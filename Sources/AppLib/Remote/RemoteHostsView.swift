@@ -17,6 +17,13 @@ struct RemoteHostsView: View {
             )
             .font(.system(size: 12)).foregroundStyle(.secondary)
             setupGuide(guide)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Account quotas").font(.headline)
+                Text("Codex quotas use the signed-in Codex CLI on the remote host. For Claude, run this once on the remote host, then use Claude Code normally.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                Text("~/.local/bin/zackeyes --configure-claude-quota")
+                    .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+            }
             Divider()
             if let message = manager.configurationError ?? error {
                 Text(message).foregroundStyle(AppColors.attention.color).font(.system(size: 12))

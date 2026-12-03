@@ -7,13 +7,20 @@ public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
     public var phase: Phase
     public var message: String?
     public var sessionCount: Int
+    public var claudeQuota: RemoteAccountQuota?
+    public var codexQuota: RemoteAccountQuota?
     public var id: UUID { host.id }
     public var keepsVisible: Bool { host.enabled && (phase == .connecting || phase == .failed || sessionCount > 0) }
-    public init(host: RemoteHost, phase: Phase, message: String? = nil, sessionCount: Int = 0) {
+    public init(
+        host: RemoteHost, phase: Phase, message: String? = nil, sessionCount: Int = 0,
+        claudeQuota: RemoteAccountQuota? = nil, codexQuota: RemoteAccountQuota? = nil
+    ) {
         self.host = host
         self.phase = phase
         self.message = message
         self.sessionCount = sessionCount
+        self.claudeQuota = claudeQuota
+        self.codexQuota = codexQuota
     }
     public var label: String {
         switch phase {
@@ -128,7 +135,7 @@ public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
                         guard !Task.isCancelled, generations[host.id] == generation else { break }
                         try sessionStore.replaceRemoteSessions(host: host, snapshot: snapshot)
                         failures = 0
-                        setStatus(host, phase: .connected, count: snapshot.sessions.count)
+                        setStatus(host, phase: .connected, snapshot: snapshot)
                     }
                     throw RemoteHostError.disconnected("SSH stream ended. Retrying…")
                 } onCancel: {
@@ -146,8 +153,12 @@ public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
             do { try await sleep(delay) } catch { return }
         }
     }
-    private func setStatus(_ host: RemoteHost, phase: RemoteHostStatus.Phase, message: String? = nil, count: Int = 0) {
-        let status = RemoteHostStatus(host: host, phase: phase, message: message, sessionCount: count)
+    private func setStatus(
+        _ host: RemoteHost, phase: RemoteHostStatus.Phase, message: String? = nil, snapshot: RemoteSnapshot? = nil
+    ) {
+        let status = RemoteHostStatus(
+            host: host, phase: phase, message: message, sessionCount: snapshot?.sessions.count ?? 0,
+            claudeQuota: snapshot?.claudeQuota, codexQuota: snapshot?.codexQuota)
         if let index = statuses.firstIndex(where: { $0.id == host.id }) {
             statuses[index] = status
         } else {

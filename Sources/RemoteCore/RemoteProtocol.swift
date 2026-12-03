@@ -40,16 +40,52 @@ public struct RemoteSessionSnapshot: Codable, Equatable, Sendable {
         return name.isEmpty || name == "/" ? "Unknown" : name
     }
 }
+public struct RemoteQuotaWindow: Codable, Equatable, Sendable {
+    public let usedPercent: Double
+    public let resetsAt: Date
+
+    public init(usedPercent: Double, resetsAt: Date) {
+        self.usedPercent = usedPercent
+        self.resetsAt = resetsAt
+    }
+}
+
+public struct RemoteAccountQuota: Codable, Equatable, Sendable {
+    public let observedAt: Date
+    public let fiveHour: RemoteQuotaWindow?
+    public let sevenDay: RemoteQuotaWindow?
+
+    public init(observedAt: Date, fiveHour: RemoteQuotaWindow? = nil, sevenDay: RemoteQuotaWindow? = nil) {
+        self.observedAt = observedAt
+        self.fiveHour = fiveHour
+        self.sevenDay = sevenDay
+    }
+
+    public func active(at now: Date) -> Self? {
+        let fiveHour = fiveHour.flatMap { $0.resetsAt > now ? $0 : nil }
+        let sevenDay = sevenDay.flatMap { $0.resetsAt > now ? $0 : nil }
+        guard fiveHour != nil || sevenDay != nil else { return nil }
+        return Self(observedAt: observedAt, fiveHour: fiveHour, sevenDay: sevenDay)
+    }
+}
+
 public struct RemoteSnapshot: Codable, Equatable, Sendable {
     public var version: Int
     public var observedAt: Date
     public var sessions: [RemoteSessionSnapshot]
     public var truncated: Bool
-    public init(version: Int = 1, observedAt: Date, sessions: [RemoteSessionSnapshot], truncated: Bool = false) {
+    public var claudeQuota: RemoteAccountQuota?
+    public var codexQuota: RemoteAccountQuota?
+    public init(
+        version: Int = 1, observedAt: Date, sessions: [RemoteSessionSnapshot], truncated: Bool = false,
+        claudeQuota: RemoteAccountQuota? = nil, codexQuota: RemoteAccountQuota? = nil
+    ) {
         self.version = version
         self.observedAt = observedAt
         self.sessions = sessions
         self.truncated = truncated
+        self.claudeQuota = claudeQuota
+        self.codexQuota = codexQuota
     }
 }
 public enum RemoteProtocolError: Error, LocalizedError, Sendable {
@@ -91,6 +127,16 @@ public enum RemoteFrameCodec {
         guard snapshot.version == 1 else { throw RemoteProtocolError.unsupportedVersion }
         guard snapshot.sessions.count <= maxSessions, validDate(snapshot.observedAt) else {
             throw RemoteProtocolError.invalidFrame
+        }
+        for quota in [snapshot.claudeQuota, snapshot.codexQuota].compactMap({ $0 }) {
+            guard validDate(quota.observedAt), quota.observedAt <= snapshot.observedAt.addingTimeInterval(300),
+                quota.fiveHour != nil || quota.sevenDay != nil
+            else { throw RemoteProtocolError.invalidFrame }
+            for window in [quota.fiveHour, quota.sevenDay].compactMap({ $0 }) {
+                guard (0...100).contains(window.usedPercent), validDate(window.resetsAt),
+                    window.resetsAt > quota.observedAt
+                else { throw RemoteProtocolError.invalidFrame }
+            }
         }
         var identities = Set<String>()
         for session in snapshot.sessions {

@@ -6,6 +6,7 @@ import SwiftUI
 /// because it couples the 5h row with a gear menu + update indicator.
 struct UsageBarsView<Trailing: View>: View {
     @ObservedObject var usageTracker: UsageTracker
+    let snapshot: UsageTracker.Snapshot?
     let trailing: Trailing
 
     /// `trailing` is placed at the end of the 5h row (same slot the
@@ -13,15 +14,17 @@ struct UsageBarsView<Trailing: View>: View {
     /// that don't need a trailing element can use `init(usageTracker:)`.
     init(
         usageTracker: UsageTracker,
+        snapshot: UsageTracker.Snapshot? = nil,
         @ViewBuilder trailing: () -> Trailing = { EmptyView() }
     ) {
         self.usageTracker = usageTracker
+        self.snapshot = snapshot
         self.trailing = trailing()
     }
 
     /// Show the selected agent's existing quota rows or the two credit summaries in their place.
     var body: some View {
-        let snap = usageTracker.snapshot
+        let snap = snapshot ?? usageTracker.snapshot
         let agent = snap.displayAgent(preferred: usageTracker.compactAgent)
         let fivePct = snap.fiveHourUsedPct(for: agent)
         let fiveReset = agent == .codex ? snap.codexFiveHourResetsAt : snap.fiveHourResetsAt

@@ -10,8 +10,42 @@ import RemoteCore
 #endif
 
 let arguments = Array(CommandLine.arguments.dropFirst())
+let usage = """
+    Usage: zackeyes --stream | --configure-claude-quota | --record-claude-quota
+    Emit Claude/Codex session and account quota snapshots as JSON lines over SSH.
+    """
+if arguments == ["--record-claude-quota"] {
+    _ = umask(0o077)
+    do {
+        let input = FileHandle.standardInput
+        var data = Data()
+        while let chunk = try input.read(upToCount: 8192), !chunk.isEmpty {
+            guard data.count + chunk.count <= RemoteClaudeQuotaCache.maxStatusBytes else { exit(0) }
+            data.append(chunk)
+        }
+        try RemoteClaudeQuotaCache().record(data)
+    } catch {
+        // A status line should not interrupt Claude Code.
+    }
+    exit(0)
+}
+if arguments == ["--configure-claude-quota"] {
+    _ = umask(0o077)
+    let directory = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 }
+        ?? (NSHomeDirectory() + "/.claude")
+    let settings = URL(fileURLWithPath: directory).appendingPathComponent("settings.json")
+    do {
+        let backup = try RemoteClaudeQuotaSetup.configure(settings: settings)
+        print("Claude quota collection is configured at \(settings.path).")
+        if let backup { print("Settings backup: \(backup.path)") }
+        exit(0)
+    } catch {
+        FileHandle.standardError.write(Data("Claude quota setup: \(error.localizedDescription)\n".utf8))
+        exit(1)
+    }
+}
 if arguments == ["--help"] || arguments == ["-h"] {
-    print("Usage: zackeyes --stream\nEmit read-only Claude/Codex session snapshots as JSON lines over SSH.")
+    print(usage)
     exit(0)
 }
 guard arguments == ["--stream"] else {
@@ -19,8 +53,8 @@ guard arguments == ["--stream"] else {
     exit(1)
 }
 signal(SIGPIPE, SIG_IGN)
-signal(SIGTERM) { _ in _exit(0) }
-signal(SIGHUP) { _ in _exit(0) }
+signal(SIGTERM, SIG_IGN)
+signal(SIGHUP, SIG_IGN)
 func writeFrame(_ data: Data) throws {
     try data.withUnsafeBytes { bytes in
         var offset = 0
@@ -36,10 +70,26 @@ func writeFrame(_ data: Data) throws {
     }
 }
 var scanner = RemoteTranscriptScanner()
+let codexQuota = CodexQuotaMonitor()
+let claudeQuota = RemoteClaudeQuotaCache()
+let terminationQueue = DispatchQueue(label: "zackeyes.remote.termination")
+let terminationSources = [SIGTERM, SIGHUP].map { signal in
+    let source = DispatchSource.makeSignalSource(signal: signal, queue: terminationQueue)
+    source.setEventHandler { @Sendable [codexQuota] in
+        codexQuota.stop()
+        _exit(0)
+    }
+    source.resume()
+    return source
+}
 while true {
     do {
-        try writeFrame(RemoteFrameCodec.encode(scanner.snapshot()))
+        var snapshot = try scanner.snapshot()
+        snapshot.claudeQuota = claudeQuota.read(now: snapshot.observedAt)
+        snapshot.codexQuota = codexQuota.reading(at: snapshot.observedAt)
+        try writeFrame(RemoteFrameCodec.encode(snapshot))
     } catch {
+        codexQuota.stop()
         // Broken stdout means the SSH consumer has gone away. Other failures
         // are reported only on stderr, never mixed into the JSONL protocol.
         if (error as NSError).domain == NSPOSIXErrorDomain && (error as NSError).code == Int(EPIPE) { exit(0) }
