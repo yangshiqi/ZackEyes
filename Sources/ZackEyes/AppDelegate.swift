@@ -152,6 +152,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         usageTracker.start(intervalSeconds: 30)
         let ledger = UsageLedgerService()
         usageLedger = ledger
+        ledger.pricingStore = ps
+        ledger.onRemoteDailyUsage = { [weak tracker = usageTracker] in tracker?.remoteDailyUsage = $0 }
         ledger.start()
 
         // 4. UI — Notch or Menu Bar (+ simulated notch on notchless Macs)
@@ -401,6 +403,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.windowController?.applyVisibility(.whenActive)
                 self.simulatedNotch?.applyVisibility(.whenActive)
             }
+        }
+        remoteManager.onUsage = { [weak ledger] host, observations in
+            ledger?.receiveRemoteUsage(host: host, observations: observations)
         }
         remoteManager.start()
 

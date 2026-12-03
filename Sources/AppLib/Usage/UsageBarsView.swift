@@ -25,6 +25,7 @@ struct UsageBarsView<Trailing: View>: View {
     /// Show the selected agent's existing quota rows or the two credit summaries in their place.
     var body: some View {
         let snap = snapshot ?? usageTracker.snapshot
+        let consumption = usageTracker.displayedConsumption
         let agent = snap.displayAgent(preferred: usageTracker.compactAgent)
         let fivePct = snap.fiveHourUsedPct(for: agent)
         let fiveReset = agent == .codex ? snap.codexFiveHourResetsAt : snap.fiveHourResetsAt
@@ -51,12 +52,12 @@ struct UsageBarsView<Trailing: View>: View {
                     EmptyView()
                 }
             }
-            if usageTracker.showTodayConsumption, snap.hasConsumption {
+            if usageTracker.showTodayConsumption, consumption.contains(where: { $0.totalTokens > 0 }) {
                 Rectangle()
                     .fill(Color.white.opacity(0.08))
                     .frame(height: 1)
                     .padding(.vertical, 2)
-                TodayConsumptionRow(days: snap.dailyUsage)
+                TodayConsumptionRow(days: consumption)
             }
             // #45 — usage freshness footnote (stale numbers shouldn't read as live).
             let freshness = agent == .codex

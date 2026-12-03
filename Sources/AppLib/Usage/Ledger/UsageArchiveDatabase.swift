@@ -170,7 +170,9 @@ actor UsageArchiveDatabase {
         try openDatabase()
         try execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", [.text(key), .blob(data)])
     }
-    func apply(records: [UsageLedgerRecord], source: String? = nil, checkpoint: Data? = nil) throws {
+    @discardableResult
+    func apply(records: [UsageLedgerRecord], source: String? = nil, checkpoint: Data? = nil) throws -> Set<Date> {
+        var changedDates = Set<Date>()
         try openDatabase()
         guard records.allSatisfy(\.isValid), (checkpoint?.count ?? 0) <= 2_097_152 else { throw Failure.invalidRecord }
         try Task.checkCancellation()
@@ -182,6 +184,7 @@ actor UsageArchiveDatabase {
                 }
                 if let old, !record.supersedes(old) { continue }
                 for changed in [old, record].compactMap({ $0 }) {
+                    changedDates.insert(changed.date)
                     try execute(
                         "UPDATE archives SET dirty=1 WHERE start<=? AND end>?",
                         [
@@ -195,6 +198,7 @@ actor UsageArchiveDatabase {
                         if let bytes = successor.first?.first, let text = String(data: bytes, encoding: .utf8),
                             let stamp = Double(text)
                         {
+                            changedDates.insert(Date(timeIntervalSince1970: stamp))
                             try execute(
                                 "UPDATE archives SET dirty=1 WHERE start<=? AND end>?",
                                 [.number(stamp), .number(stamp)])
@@ -215,22 +219,24 @@ actor UsageArchiveDatabase {
             }
             try Task.checkCancellation()
             try execute("COMMIT")
+            return changedDates
         } catch {
             try? execute("ROLLBACK")
             throw error
         }
     }
-    func records(start: Date, end: Date) throws -> [UsageLedgerRecord] {
+    func records(start: Date, end: Date, remoteOnly: Bool = false) throws -> [UsageLedgerRecord] {
         try openDatabase()
-        var rows = try query(
-            "SELECT body FROM observations WHERE date>=? AND date<? UNION ALL SELECT body FROM observations INDEXED BY observation_interval_window WHERE end IS NOT NULL AND end>? AND date<?",
-            [
-                .number(start.timeIntervalSince1970), .number(end.timeIntervalSince1970),
-                .number(start.timeIntervalSince1970), .number(start.timeIntervalSince1970),
-            ])
+        let bounds: [Value] = [.number(start.timeIntervalSince1970), .number(end.timeIntervalSince1970)]
+        let scope = remoteOnly ? " AND session LIKE 'remote:%'" : ""
+        var rows = try query("SELECT body FROM observations WHERE date>=? AND date<?" + scope, bounds)
+        if !remoteOnly {
+            rows += try query(
+                "SELECT body FROM observations INDEXED BY observation_interval_window WHERE end IS NOT NULL AND end>? AND date<?",
+                [.number(start.timeIntervalSince1970), .number(start.timeIntervalSince1970)])
+        }
         let sessions = try query(
-            "SELECT DISTINCT session FROM observations WHERE kind='counter' AND date>=? AND date<?",
-            [.number(start.timeIntervalSince1970), .number(end.timeIntervalSince1970)])
+            "SELECT DISTINCT session FROM observations WHERE kind='counter' AND date>=? AND date<?" + scope, bounds)
         for session in sessions {
             guard let bytes = session.first, let name = String(data: bytes, encoding: .utf8) else { continue }
             rows += try query(

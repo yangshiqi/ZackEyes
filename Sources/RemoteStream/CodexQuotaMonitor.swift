@@ -17,8 +17,21 @@ final class CodexQuotaMonitor: @unchecked Sendable {
     private var latest: RemoteAccountQuota?
     private var child: Process?
     private var stopped = false
+    private let launcher: URL
+    private let executable: String?
+    private let environment: [String: String]
 
-    init() {
+    init(configuration: RemoteAgentConfiguration, launcher: URL) {
+        self.launcher = launcher
+        var environment = ProcessInfo.processInfo.environment
+        if let path = configuration.codexPath { environment["PATH"] = path }
+        self.environment = environment
+        let path = environment["PATH"] ?? ""
+        let candidates = configuration.codexExecutable.map { [$0] }
+            ?? path.split(separator: ":").map { String($0) + "/codex" } + [NSHomeDirectory() + "/.local/bin/codex"]
+        executable = candidates.first {
+            $0.hasPrefix("/") && !$0.contains("\0") && FileManager.default.isExecutableFile(atPath: $0)
+        }
         DispatchQueue(label: "zackeyes.remote.codex-quota").async { [self] in
             while beginRequest() {
                 let quota = fetch()
@@ -36,7 +49,7 @@ final class CodexQuotaMonitor: @unchecked Sendable {
     func stop() {
         lock.withLock {
             stopped = true
-            if let child, child.isRunning { kill(child.processIdentifier, SIGKILL) }
+            if let child { Self.terminate(child) }
         }
         request.wait()
     }
@@ -50,20 +63,15 @@ final class CodexQuotaMonitor: @unchecked Sendable {
     }
 
     private func fetch() -> RemoteAccountQuota? {
-        let fm = FileManager.default
-        let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
-        let candidates = path.split(separator: ":").map { String($0) + "/codex" }
-            + [NSHomeDirectory() + "/.local/bin/codex"]
-        guard let command = candidates.first(where: { $0.hasPrefix("/") && fm.isExecutableFile(atPath: $0) }) else {
-            return nil
-        }
+        guard let executable else { return nil }
 
         let input = Pipe()
         let output = Pipe()
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: command)
+        process.executableURL = launcher
+        process.environment = environment
         process.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
-        process.arguments = ["app-server", "--listen", "stdio://"]
+        process.arguments = ["--run-codex-app-server", executable]
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
@@ -78,7 +86,7 @@ final class CodexQuotaMonitor: @unchecked Sendable {
         defer {
             try? writer.close()
             try? reader.close()
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            Self.terminate(process)
             process.waitUntilExit()
             lock.withLock { child = nil }
         }
@@ -99,6 +107,12 @@ final class CodexQuotaMonitor: @unchecked Sendable {
         } catch {
             return nil
         }
+    }
+
+    private static func terminate(_ process: Process) {
+        let pid = process.processIdentifier
+        // If startup has not set its group yet, it has not launched any descendants.
+        if kill(-pid, SIGKILL) != 0 && process.isRunning { kill(pid, SIGKILL) }
     }
 
     private struct ReplyReader {

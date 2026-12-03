@@ -44,6 +44,30 @@ public struct DayUsage: Sendable, Codable, Equatable {
     }
 }
 
+extension DayUsage {
+    static func combined(local: [Self], remote: [Self]) -> [Self] {
+        func sum(_ left: Double?, _ right: Double?) -> Double? {
+            guard left != nil || right != nil else { return nil }
+            return (left ?? 0) + (right ?? 0)
+        }
+        var days = Dictionary(uniqueKeysWithValues: local.map { ($0.dayStart, $0) })
+        for addition in remote {
+            var day = days[addition.dayStart] ?? Self(dayStart: addition.dayStart)
+            day.claudeTokens += addition.claudeTokens
+            day.codexTokens += addition.codexTokens
+            day.claudeCostUSD = sum(day.claudeCostUSD, addition.claudeCostUSD)
+            day.codexCostUSD = sum(day.codexCostUSD, addition.codexCostUSD)
+            day.anyUnpriced = day.anyUnpriced || addition.anyUnpriced
+            day.inputTokens += addition.inputTokens
+            day.outputTokens += addition.outputTokens
+            day.cacheWriteTokens += addition.cacheWriteTokens
+            day.cacheReadTokens += addition.cacheReadTokens
+            days[day.dayStart] = day
+        }
+        return Array(days.values.sorted { $0.dayStart < $1.dayStart }.suffix(7))
+    }
+}
+
 extension UsageTracker {
     /// Sum `src` tallies into `dst` (per day, per model).
     nonisolated static func mergeTallies(

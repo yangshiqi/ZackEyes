@@ -145,6 +145,11 @@ public final class UsageTracker: ObservableObject {
     }
 
     @Published public private(set) var snapshot: Snapshot = .empty
+    @Published public var remoteDailyUsage: [DayUsage] = []
+
+    var displayedConsumption: [DayUsage] {
+        DayUsage.combined(local: snapshot.dailyUsage, remote: remoteDailyUsage)
+    }
     /// Raw local account observations for retiring public reset notices.
     public var onCodexQuotaReadings: (([CodexQuotaReading]) -> Void)?
 

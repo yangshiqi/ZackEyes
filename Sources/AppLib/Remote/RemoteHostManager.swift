@@ -37,6 +37,7 @@ public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
     @Published public private(set) var statuses: [RemoteHostStatus] = []
     @Published public private(set) var configurationError: String?
     public var onChange: (() -> Void)?
+    public var onUsage: ((UUID, [RemoteUsageObservation]) -> Void)?
     private let sessionStore: SessionStore
     private let store: RemoteHostStore
     private let connect: Connector
@@ -136,6 +137,7 @@ public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
                         try sessionStore.replaceRemoteSessions(host: host, snapshot: snapshot)
                         failures = 0
                         setStatus(host, phase: .connected, snapshot: snapshot)
+                        if let usage = snapshot.usage, !usage.isEmpty { onUsage?(snapshot.usageSource ?? host.id, usage) }
                     }
                     throw RemoteHostError.disconnected("SSH stream ended. Retrying…")
                 } onCancel: {

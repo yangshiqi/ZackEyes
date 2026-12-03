@@ -10,6 +10,17 @@ import RemoteCore
 #endif
 
 let arguments = Array(CommandLine.arguments.dropFirst())
+if arguments.count == 2, arguments[0] == "--run-codex-app-server" {
+    // Isolate launchers which spawn the native binary instead of exec'ing it.
+    guard getpgrp() == getpid() || setpgid(0, 0) == 0 else { _exit(1) }
+    signal(SIGPIPE, SIG_DFL)
+    let command = arguments[1]
+    var args = [command, "app-server", "--listen", "stdio://"].map { value in value.withCString { strdup($0) } }
+    args.append(nil)
+    _ = command.withCString { execv($0, &args) }
+    _exit(1)
+}
+let configuration = RemoteAgentConfiguration.load()
 let usage = """
     Usage: zackeyes --stream | --configure-claude-quota | --record-claude-quota
     Emit Claude/Codex session and account quota snapshots as JSON lines over SSH.
@@ -23,7 +34,8 @@ if arguments == ["--record-claude-quota"] {
             guard data.count + chunk.count <= RemoteClaudeQuotaCache.maxStatusBytes else { exit(0) }
             data.append(chunk)
         }
-        try RemoteClaudeQuotaCache().record(data)
+        let directory = configuration.claudeDirectory(recorder: true).appendingPathComponent(".zackeyes")
+        try RemoteClaudeQuotaCache(directory: directory).record(data)
     } catch {
         // A status line should not interrupt Claude Code.
     }
@@ -31,9 +43,7 @@ if arguments == ["--record-claude-quota"] {
 }
 if arguments == ["--configure-claude-quota"] {
     _ = umask(0o077)
-    let directory = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 }
-        ?? (NSHomeDirectory() + "/.claude")
-    let settings = URL(fileURLWithPath: directory).appendingPathComponent("settings.json")
+    let settings = configuration.claudeDirectory().appendingPathComponent("settings.json")
     do {
         let backup = try RemoteClaudeQuotaSetup.configure(settings: settings)
         print("Claude quota collection is configured at \(settings.path).")
@@ -69,9 +79,17 @@ func writeFrame(_ data: Data) throws {
         }
     }
 }
-var scanner = RemoteTranscriptScanner()
-let codexQuota = CodexQuotaMonitor()
-let claudeQuota = RemoteClaudeQuotaCache()
+let claudeDirectory = configuration.claudeDirectory()
+let claudeRoot = claudeDirectory.appendingPathComponent("projects")
+let codexDirectory = ProcessInfo.processInfo.environment["CODEX_HOME"].flatMap { $0.isEmpty ? nil : $0 }
+    ?? (NSHomeDirectory() + "/.codex")
+let codexRoot = URL(fileURLWithPath: codexDirectory).appendingPathComponent("sessions")
+var scanner = RemoteTranscriptScanner(claudeRoot: claudeRoot, codexRoot: codexRoot)
+let usageSource = RemoteUsageSourceID.load()
+let tokenUsage = RemoteUsageMonitor(claudeRoot: claudeRoot, codexRoot: codexRoot)
+let ownExecutable = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
+let codexQuota = CodexQuotaMonitor(configuration: configuration, launcher: ownExecutable)
+let claudeQuota = RemoteClaudeQuotaCache(directory: claudeDirectory.appendingPathComponent(".zackeyes"))
 let terminationQueue = DispatchQueue(label: "zackeyes.remote.termination")
 let terminationSources = [SIGTERM, SIGHUP].map { signal in
     let source = DispatchSource.makeSignalSource(signal: signal, queue: terminationQueue)
@@ -87,7 +105,18 @@ while true {
         var snapshot = try scanner.snapshot()
         snapshot.claudeQuota = claudeQuota.read(now: snapshot.observedAt)
         snapshot.codexQuota = codexQuota.reading(at: snapshot.observedAt)
-        try writeFrame(RemoteFrameCodec.encode(snapshot))
+        if let usageSource, let batch = tokenUsage.nextBatch() {
+            snapshot.usageSource = usageSource
+            snapshot.usage = batch
+        }
+        let frame: Data
+        do {
+            frame = try RemoteFrameCodec.encode(snapshot)
+        } catch RemoteProtocolError.oversizedFrame where snapshot.usage != nil {
+            snapshot.usage = nil
+            frame = try RemoteFrameCodec.encode(snapshot)
+        }
+        try writeFrame(frame)
     } catch {
         codexQuota.stop()
         // Broken stdout means the SSH consumer has gone away. Other failures

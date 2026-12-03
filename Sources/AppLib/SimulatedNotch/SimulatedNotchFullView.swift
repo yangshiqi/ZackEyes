@@ -59,6 +59,7 @@ struct SimulatedNotchFullView: View {
 
     private var usageHeader: some View {
         let snap = quotaSnapshot
+        let consumption = usageTracker.displayedConsumption
         let codexOnly = snap.hasCodexData && !snap.hasClaudeData
         let bothActive = snap.hasClaudeData && snap.hasCodexData
 
@@ -119,12 +120,12 @@ struct SimulatedNotchFullView: View {
                     resetsAt: useCodex ? snap.codexSevenDayResetsAt : snap.sevenDayResetsAt
                 )
             }
-            if usageTracker.showTodayConsumption, snap.hasConsumption {
+            if usageTracker.showTodayConsumption, consumption.contains(where: { $0.totalTokens > 0 }) {
                 Rectangle()
                     .fill(Color.white.opacity(0.08))
                     .frame(height: 1)
                     .padding(.top, 2)
-                TodayConsumptionRow(days: snap.dailyUsage)
+                TodayConsumptionRow(days: consumption)
             }
             // #45 — usage freshness footnote (stale numbers shouldn't read as live).
             // #166 review (Gemini): in the split header both agents show, so the one

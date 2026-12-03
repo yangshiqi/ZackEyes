@@ -142,7 +142,7 @@ struct UsageLedgerSummary: Codable, Sendable {
 
     /// Counter observations are merged across all files and persisted scans
     /// before differencing, so copied/truncated prefixes cannot mint tokens.
-    private static func normalizedTokens(_ records: [UsageLedgerRecord]) -> [UsageLedgerRecord] {
+    static func normalizedTokens(_ records: [UsageLedgerRecord]) -> [UsageLedgerRecord] {
         var result = records.filter { $0.kind != .counter }
         let groups = Dictionary(grouping: records.filter { $0.kind == .counter }, by: { $0.session })
         for counters in groups.values {

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run on the target architecture, without any Swift toolchain in PATH."""
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,11 @@ with tempfile.TemporaryDirectory(prefix='zackeyes-remote-smoke-') as directory:
         f'#!{sys.executable}\n'
         'import json, os, sys, time\n'
         'if pidfile := os.environ.get("ZACKEYES_SMOKE_PIDFILE"):\n'
-        '    with open(pidfile, "w") as marker: marker.write(str(os.getpid()))\n'
+        '    child = os.fork()\n'
+        '    if child:\n'
+        '        os.waitpid(child, 0)\n'
+        '        sys.exit(0)\n'
+        '    with open(pidfile, "w") as marker: marker.write(f"{os.getppid()} {os.getpid()}")\n'
         '    time.sleep(60)\n'
         'init = json.loads(sys.stdin.readline())\n'
         'assert init["method"] == "initialize"\n'
@@ -29,14 +34,28 @@ with tempfile.TemporaryDirectory(prefix='zackeyes-remote-smoke-') as directory:
         'print(json.dumps({"id": request["id"], "result": {"rateLimits": quota}}), flush=True)\n'
     )
     codex.chmod(0o700)
-    env = dict(os.environ, PATH=f'{directory}:/usr/bin:/bin')
+    home = Path(directory) / 'home'
+    profile = home / '.claude'
+    projects = profile / 'projects'
+    projects.mkdir(parents=True)
+    (projects / 'fixture.jsonl').write_text(json.dumps({
+        'type': 'assistant', 'sessionId': 'fixture', 'cwd': '/work/fixture',
+        'timestamp': datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
+        'message': {'id': 'fixture', 'model': 'claude-fixture', 'usage': {'input_tokens': 3, 'output_tokens': 7}},
+    }) + '\n')
+    settings = home / '.zackeyes'
+    settings.mkdir()
+    (settings / 'remote.json').write_text(json.dumps({'codexExecutable': str(codex), 'codexPath': '/usr/bin:/bin'}))
+    env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home), CLAUDE_CONFIG_DIR=str(profile),
+               CODEX_HOME=str(home / '.codex'), PATH='/usr/bin:/bin')
     help_text = subprocess.check_output([binary, '--help'], env=env, text=True, timeout=10)
     assert 'zackeyes --stream' in help_text
     process = subprocess.Popen([binary, '--stream'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     try:
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ)
-            for _ in range(3):
+            quota_seen = usage_seen = False
+            for _ in range(4):
                 assert selector.select(timeout=15), 'Missing snapshot'
                 frame = process.stdout.readline(1_048_577)
                 assert len(frame) <= 1_048_576 and frame.endswith(b'\n'), 'Invalid snapshot framing'
@@ -45,9 +64,15 @@ with tempfile.TemporaryDirectory(prefix='zackeyes-remote-smoke-') as directory:
                 if 'codex_quota' in snapshot:
                     quota = snapshot['codex_quota']
                     assert quota['seven_day']['used_percent'] == 23 and 'five_hour' not in quota
+                    quota_seen = True
+                if snapshot.get('usage'):
+                    assert snapshot.get('usage_source')
+                    assert snapshot['usage'][0]['input'] == 3 and snapshot['usage'][0]['output'] == 7
+                    usage_seen = True
+                if quota_seen and usage_seen:
                     break
             else:
-                raise AssertionError('Missing account quota from Codex app-server fixture')
+                raise AssertionError(f'Missing fixture data: quota={quota_seen}, usage={usage_seen}')
     finally:
         process.terminate()
         try:
@@ -66,17 +91,16 @@ with tempfile.TemporaryDirectory(prefix='zackeyes-remote-smoke-') as directory:
             deadline = time.monotonic() + 10
             while (not marker.exists() or not marker.stat().st_size) and time.monotonic() < deadline:
                 time.sleep(0.05)
-            child = int(marker.read_text())
+            launcher, child = map(int, marker.read_text().split())
+            assert os.getpgid(child) == launcher
             process.terminate()
             assert process.wait(timeout=5) == 0, 'Helper did not stop during account refresh'
-            try:
-                os.kill(child, 0)
-            except ProcessLookupError:
-                pass
-            else:
-                raise AssertionError('Codex app-server child survived helper shutdown')
+            for pid in (launcher, child):
+                state = subprocess.run(['/bin/ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True)
+                assert not state.stdout.strip() or state.stdout.strip().startswith('Z'), (
+                    f'Codex app-server process {pid} survived helper shutdown')
         finally:
             if process.poll() is None:
                 process.kill()
                 process.wait()
-print('PASS native helper --help, protocol-v1 sessions, account quota and clean shutdown')
+print('PASS native helper --help, protocol-v1 sessions, account quota, token usage and clean process-group shutdown')

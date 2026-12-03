@@ -1,0 +1,47 @@
+import Foundation
+
+/// Token-only evidence. Codex values are cumulative, Claude values are per message.
+public struct RemoteUsageObservation: Codable, Equatable, Sendable {
+    public var id: String
+    public var session: String
+    public var agent: RemoteAgent
+    public var timestamp: Double
+    public var project: String
+    public var model: String
+    public var input: Int
+    public var output: Int
+    public var cacheRead: Int
+    public var cacheWrite: Int
+    public var baseline: Bool?
+
+    public init(id: String, session: String, agent: RemoteAgent, timestamp: Double,
+                project: String, model: String, input: Int, output: Int, cacheRead: Int = 0,
+                cacheWrite: Int = 0, baseline: Bool? = nil) {
+        self.id = id
+        self.session = session
+        self.agent = agent
+        self.timestamp = timestamp
+        self.project = project
+        self.model = model
+        self.input = input
+        self.output = output
+        self.cacheRead = cacheRead
+        self.cacheWrite = cacheWrite
+        self.baseline = baseline
+    }
+
+    public var date: Date { Date(timeIntervalSince1970: timestamp) }
+    public static let batchLimit = 512
+    public static let historyDays = 90
+
+    var isValid: Bool {
+        let limit = agent == .claude ? 1_000_000_000 : 1_000_000_000_000
+        return !id.isEmpty && !session.isEmpty
+            && [id, session, project, model].allSatisfy {
+                $0.utf8.count <= 128 && !$0.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+            }
+            && (946_684_800...4_102_444_800).contains(timestamp)
+            && [input, output, cacheRead, cacheWrite].allSatisfy { (0...limit).contains($0) }
+            && (baseline != true || agent == .codex)
+    }
+}

@@ -1,4 +1,5 @@
 import Foundation
+import RemoteCore
 
 @MainActor
 public final class UsageLedgerService: ObservableObject {
@@ -20,6 +21,8 @@ public final class UsageLedgerService: ObservableObject {
     private var job: Task<Void, Never>?
     private var generation = 0
     private var refreshGeneration = 0
+    public weak var pricingStore: PricingStore?
+    public var onRemoteDailyUsage: (([DayUsage]) -> Void)?
     private var mode: UsageArchiveEngine.Mode = .automatic
 
     public convenience init(
@@ -111,14 +114,32 @@ public final class UsageLedgerService: ObservableObject {
                     days: selected, now: now(), calendar: zone, includeCacheReads: cachedReads)
             }
             let last = try await engine.lastSettlement(calendar: zone)
+            let remoteDaily = try await database.remoteDaily(
+                now: now(), calendar: zone, pricing: pricingStore?.table ?? .empty)
             guard token == generation, refreshToken == refreshGeneration, !Task.isCancelled,
                 selected == days, cachedReads == includeCacheReads,
                 UsageArchiveDatabase.zone(zone) == UsageArchiveDatabase.zone(calendar())
             else { return }
             summary = report
+            onRemoteDailyUsage?(remoteDaily)
             settledThrough = last.flatMap { zone.date(byAdding: .day, value: -1, to: $0) }
         } catch is CancellationError {} catch { if token == generation { errorMessage = error.localizedDescription } }
     }
+    public func receiveRemoteUsage(host: UUID, observations: [RemoteUsageObservation]) {
+        let token = generation
+        Task { [weak self] in
+            guard let self, token == self.generation else { return }
+            do {
+                let changed = try await self.database.applyRemote(
+                    observations, host: host, now: self.now(), calendar: self.calendar())
+                guard changed, token == self.generation else { return }
+                await self.refresh()
+            } catch is CancellationError {} catch {
+                if token == self.generation { self.errorMessage = error.localizedDescription }
+            }
+        }
+    }
+
     func updateNow() { begin(.automatic) }
     func importLegacy() { begin(.legacy) }
     func importHistory() { begin(.history) }
