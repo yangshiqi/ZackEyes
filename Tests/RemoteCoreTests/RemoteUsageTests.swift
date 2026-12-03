@@ -43,7 +43,7 @@ struct RemoteUsageTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let ids = await withTaskGroup(of: UUID?.self) { group in
-            for _ in 0..<8 { group.addTask { RemoteUsageSourceID.load(directory: directory) } }
+            for _ in 0..<8 { group.addTask { try? RemoteUsageSourceID.load(directory: directory).get() } }
             var result: [UUID?] = []
             for await id in group { result.append(id) }
             return result
@@ -63,18 +63,23 @@ struct RemoteUsageTests {
             """ + "\n"
         let next = """
             {"type":"session_meta","payload":{"id":"page","history_base":{"thread_id":"\(parent)","end_byte_offset":\(first.utf8.count)}}}
-            {"type":"event_msg","timestamp":"2023-11-14T22:13:20.002Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30,"output_tokens":7}}}}
+            {"type":"event_msg","timestamp":"2023-11-14T22:13:20.001Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30,"output_tokens":7}}}}
             """ + "\n"
         let inputs = [(first, root.appendingPathComponent("rollout-\(parent).jsonl")), (next, root.appendingPathComponent("page.jsonl"))]
         for (text, file) in inputs {
-            try Data(text.utf8).write(to: file)
+            try Data((file.lastPathComponent == "page.jsonl" ? String(text.prefix(35)) : text).utf8).write(to: file)
             try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: file.path)
         }
         var scanner = RemoteUsageScanner(claudeRoot: root.appendingPathComponent("none"), codexRoot: root)
+        #expect(scanner.scan(now: now).count == 1)
+        let handle = try FileHandle(forWritingTo: root.appendingPathComponent("page.jsonl"))
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(next.dropFirst(35).utf8))
+        try handle.close()
         let records = scanner.scan(now: now)
         let child = try #require(records.first { $0.input == 30 })
         #expect(child.baseline == false)
-        #expect(records.contains { $0.session == child.session && $0.baseline == true && $0.input == 25 })
+        #expect(records.contains { $0.session == child.session && $0.baseline == true && $0.pinnedPredecessor == true && $0.input == 25 })
     }
 
     @Test func publishesRecentFilesBeforeReadingTheHistoryFiles() throws {

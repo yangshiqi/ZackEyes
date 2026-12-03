@@ -19,6 +19,7 @@ struct UsageLedgerRecord: Codable, Equatable, Sendable {
     var cacheWrite = 0
     var tool: String? = nil
     var baseline: Bool? = nil
+    var pinnedPredecessor: Bool? = nil
     var end: Date? = nil
 
     var tokens: Int { input + output + cacheWrite }
@@ -29,6 +30,7 @@ struct UsageLedgerRecord: Codable, Equatable, Sendable {
             }
             && [input, output, cacheRead, cacheWrite].allSatisfy { (0...(kind == .counter ? CodexUsageTotals.maximumCumulativeTokens : 1_000_000_000)).contains($0) }
             && (baseline != true || kind == .counter)
+            && (pinnedPredecessor != true || baseline == true)
             && date.timeIntervalSince1970.isFinite
             && (end.map { $0.timeIntervalSince1970.isFinite && $0 >= date } ?? true)
             && ((kind == .work || kind == .wait) == (end != nil))

@@ -12,6 +12,24 @@ public struct CodexUsageTotals: Sendable, Equatable {
               value.rounded(.towardZero) == value else { return nil }
         return Int(value)
     }
+    static let counterKeys = ["input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens"]
+
+    static func update(_ fields: [String: Any], previous: [Int]) -> [Int]? {
+        guard counterKeys.contains(where: { fields[$0] != nil }) else { return nil }
+        let baseline = previous.isEmpty ? [0, 0, 0, 0] : previous
+        var values = baseline
+        for (index, key) in counterKeys.enumerated() {
+            if let raw = fields[key] {
+                guard let count = decodeCounter(raw) else { return nil }
+                values[index] = count
+            }
+        }
+        if values[0] < baseline[0] || values[1] < baseline[1] {
+            for index in counterKeys.indices where fields[counterKeys[index]] == nil { values[index] = 0 }
+        }
+        return values
+    }
+
     public var input: Int
     public var cached: Int
     public var writes: Int

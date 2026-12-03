@@ -44,18 +44,24 @@ public enum RemoteQuotaSource {
     }
 
     public static func codex(from data: Data, now: Date) -> RemoteAccountQuota? {
+        codexResult(from: data, now: now) ?? nil
+    }
+
+    /// Outer nil represents a failed request. Inner nil is a successful reply
+    /// with no account windows, which clears readings from a previous account.
+    package static func codexResult(from data: Data, now: Date) -> RemoteAccountQuota?? {
         guard let result = (try? JSONDecoder().decode(CodexReply.self, from: data))?.result else { return nil }
         guard let limits = result.rateLimitsByLimitId?["codex"] ?? result.rateLimits,
             limits.limitId == nil || limits.limitId == "codex", limits.limitName == nil
-        else { return nil }
+        else { return .some(nil) }
         let windows = [limits.primary, limits.secondary].compactMap { $0 }
         let fiveHour = windows.first { $0.windowDurationMins == 300 }
         let sevenDay = windows.first { $0.windowDurationMins == 10_080 }
-        return RemoteAccountQuota(
+        return .some(RemoteAccountQuota(
             observedAt: now,
             fiveHour: window(fiveHour?.usedPercent, fiveHour?.resetsAt, now: now),
             sevenDay: window(sevenDay?.usedPercent, sevenDay?.resetsAt, now: now)
-        ).active(at: now)
+        ).active(at: now))
     }
 
     private static func window(_ percent: Double?, _ reset: Double?, now: Date) -> RemoteQuotaWindow? {

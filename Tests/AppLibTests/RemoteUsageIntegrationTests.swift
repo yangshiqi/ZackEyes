@@ -1,5 +1,6 @@
 import Foundation
 import RemoteCore
+import SQLite3
 import Testing
 
 @testable import AppLib
@@ -55,6 +56,60 @@ import Testing
         let today = calendar.date(byAdding: .day, value: 1, to: yesterday)!
         let live = try await db.remoteDaily(now: today, calendar: calendar, pricing: .empty)
         #expect(live.reduce(0) { $0 + $1.totalTokens } == 11)
+    }
+
+    @Test func failedFirstArchiveWriteCanBeRetriedWithTheSameBatch() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("archive.sqlite")
+        let db = UsageArchiveDatabase(url: url)
+        _ = try await db.metadata("setup")
+        var connection: OpaquePointer?
+        #expect(sqlite3_open(url.path, &connection) == SQLITE_OK)
+        let writer = try #require(connection)
+        defer { sqlite3_close(writer) }
+        #expect(sqlite3_exec(writer, "CREATE TRIGGER reject_archive BEFORE INSERT ON archives BEGIN SELECT RAISE(FAIL, 'test'); END", nil, nil, nil) == SQLITE_OK)
+        let now = Date(timeIntervalSince1970: 1_700_044_000)
+        let calendar = Calendar(identifier: .gregorian)
+        let yesterday = calendar.startOfDay(for: now).addingTimeInterval(-100)
+        let observed = RemoteUsageObservation(id: "message", session: "thread", agent: .claude,
+            timestamp: yesterday.timeIntervalSince1970, project: "App", model: "Claude", input: 2, output: 3)
+        let host = UUID()
+        await #expect(throws: UsageArchiveDatabase.Failure.self) {
+            try await db.applyRemote([observed], host: host, now: now, calendar: calendar)
+        }
+        #expect(try await db.records(start: yesterday, end: now).isEmpty)
+        #expect(sqlite3_exec(writer, "DROP TRIGGER reject_archive", nil, nil, nil) == SQLITE_OK)
+        #expect(try await db.applyRemote([observed], host: host, now: now, calendar: calendar))
+        #expect(try await db.summary(days: 7, now: now, calendar: calendar).totalTokens == 5)
+        #expect(try await !db.applyRemote([observed], host: host, now: now, calendar: calendar))
+    }
+
+    @Test func pinnedBaselineSortsBeforeASameTimeCounterReset() {
+        let now = Date(timeIntervalSince1970: 1_700_044_000)
+        var baseline = UsageLedgerRecord(id: "z", session: "thread", agent: .codex,
+            project: "App", model: "Codex", date: now, kind: .counter, input: 1000, output: 80,
+            baseline: true, pinnedPredecessor: true)
+        var reset = baseline
+        reset.id = "a"
+        reset.input = 1
+        reset.output = 2
+        reset.baseline = false
+        reset.pinnedPredecessor = nil
+        var next = reset
+        next.id = "next"
+        next.date = now.addingTimeInterval(1)
+        next.input = 3
+        next.output = 4
+        #expect(UsageLedgerSummary.normalizedTokens([next, reset, baseline]).map(\.tokens) == [3, 4])
+        var parent = baseline
+        parent.id = "parent"
+        parent.baseline = false
+        parent.pinnedPredecessor = nil
+        #expect(UsageLedgerSummary.normalizedTokens([next, reset, baseline, parent]).map(\.tokens) == [1080, 3, 4])
+        baseline.input = 0
+        baseline.output = 0
+        #expect(UsageLedgerSummary.normalizedTokens([next, reset, baseline]).map(\.tokens) == [3, 4])
     }
 
     @Test func displayedConsumptionCombinesMachinesWithoutReplacingLocalData() {

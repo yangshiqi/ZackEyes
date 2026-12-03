@@ -111,10 +111,19 @@ with tempfile.TemporaryDirectory(prefix='zackeyes-remote-smoke-') as directory:
             if returncode != 0:
                 error = process.stderr.read(4096).decode(errors='replace')
                 raise AssertionError(f'Helper did not stop during account refresh ({returncode}): {error}')
-            for pid in (launcher, child):
-                state = subprocess.run(['/bin/ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True)
-                assert not state.stdout.strip() or state.stdout.strip().startswith('Z'), (
-                    f'Codex app-server process {pid} survived helper shutdown')
+            pids = [launcher, child]
+            until = time.monotonic() + 2
+            while pids:
+                still_running = []
+                for pid in pids:
+                    state = subprocess.run(['/bin/ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True)
+                    if state.stdout.strip() and not state.stdout.strip().startswith('Z'):
+                        still_running.append(pid)
+                pids = still_running
+                if not pids:
+                    break
+                assert time.monotonic() < until, f'Codex app-server processes {pids} survived helper shutdown'
+                time.sleep(0.05)
         finally:
             if process.poll() is None:
                 process.kill()

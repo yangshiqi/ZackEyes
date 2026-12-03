@@ -46,6 +46,7 @@ public enum RemoteClaudeQuotaSetup {
         }
         let original: Data?
         if let attributes {
+            if attributes[.type] as? FileAttributeType == .typeSymbolicLink { throw LinkedSettings() }
             guard attributes[.type] as? FileAttributeType == .typeRegular else {
                 throw CocoaError(.fileWriteNoPermission)
             }
@@ -83,6 +84,10 @@ public enum RemoteClaudeQuotaSetup {
         }
         try replacement.write(to: settings, options: .atomic)
         return backup
+    }
+
+    public struct LinkedSettings: LocalizedError {
+        public var errorDescription: String? { "Claude settings.json is a symlink. Configure the statusLine in the linked file." }
     }
 
     public struct ExistingStatusLine: LocalizedError {

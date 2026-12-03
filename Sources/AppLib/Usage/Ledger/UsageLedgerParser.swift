@@ -69,6 +69,7 @@ enum UsageLedgerParser {
                     session: session, agent: agent, project: project, model: model, date: inherited.date, kind: .counter,
                     input: u.input, output: u.output, cacheRead: u.cached, cacheWrite: u.writes)
                 record.baseline = true
+                record.pinnedPredecessor = true
                 state.inheritedBaseline = record
             }
         }

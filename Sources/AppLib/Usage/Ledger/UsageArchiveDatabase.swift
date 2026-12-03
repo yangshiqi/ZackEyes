@@ -171,7 +171,10 @@ actor UsageArchiveDatabase {
         try execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", [.text(key), .blob(data)])
     }
     @discardableResult
-    func apply(records: [UsageLedgerRecord], source: String? = nil, checkpoint: Data? = nil) throws -> Set<Date> {
+    func apply(
+        records: [UsageLedgerRecord], source: String? = nil, checkpoint: Data? = nil,
+        remoteArchive: (calendar: Calendar, days: Range<Date>)? = nil
+    ) throws -> Set<Date> {
         var changedDates = Set<Date>()
         try openDatabase()
         guard records.allSatisfy(\.isValid), (checkpoint?.count ?? 0) <= 2_097_152 else { throw Failure.invalidRecord }
@@ -216,6 +219,15 @@ actor UsageArchiveDatabase {
             }
             if let source, let checkpoint {
                 try execute("INSERT OR REPLACE INTO sources VALUES(?,?)", [.text(source), .blob(checkpoint)])
+            }
+            if let remoteArchive {
+                let zone = remoteArchive.calendar
+                let dates = Set(try dirtyDays(calendar: zone) + changedDates.map { zone.startOfDay(for: $0) })
+                for day in dates.sorted() where remoteArchive.days.contains(day) {
+                    try Task.checkCancellation()
+                    try archive(day: day, calendar: zone)
+                    changedDates.insert(day)
+                }
             }
             try Task.checkCancellation()
             try execute("COMMIT")

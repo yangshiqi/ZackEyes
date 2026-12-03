@@ -18,7 +18,7 @@ final class CodexQuotaMonitor: @unchecked Sendable {
     private var child: Process?
     private var stopped = false
     private let launcher: URL
-    private let executable: String?
+    private let candidates: [String]
     private let environment: [String: String]
 
     init(configuration: RemoteAgentConfiguration, launcher: URL) {
@@ -27,15 +27,11 @@ final class CodexQuotaMonitor: @unchecked Sendable {
         if let path = configuration.codexPath { environment["PATH"] = path }
         self.environment = environment
         let path = environment["PATH"] ?? ""
-        let candidates = configuration.codexExecutable.map { [$0] }
+        candidates = configuration.codexExecutable.map { [$0] }
             ?? path.split(separator: ":").map { String($0) + "/codex" } + [NSHomeDirectory() + "/.local/bin/codex"]
-        executable = candidates.first {
-            $0.hasPrefix("/") && !$0.contains("\0") && FileManager.default.isExecutableFile(atPath: $0)
-        }
         DispatchQueue(label: "zackeyes.remote.codex-quota").async { [self] in
             while beginRequest() {
-                let quota = fetch()
-                lock.withLock { latest = quota }
+                if let quota = fetch() { lock.withLock { latest = quota } }
                 request.leave()
                 Thread.sleep(forTimeInterval: 60)
             }
@@ -62,8 +58,10 @@ final class CodexQuotaMonitor: @unchecked Sendable {
         }
     }
 
-    private func fetch() -> RemoteAccountQuota? {
-        guard let executable else { return nil }
+    private func fetch() -> RemoteAccountQuota?? {
+        guard let executable = candidates.first(where: {
+            $0.hasPrefix("/") && !$0.contains("\0") && FileManager.default.isExecutableFile(atPath: $0)
+        }) else { return nil }
 
         let input = Pipe()
         let output = Pipe()
@@ -103,7 +101,7 @@ final class CodexQuotaMonitor: @unchecked Sendable {
             let quotaRequest = #"{"id":2,"method":"account/rateLimits/read"}"#
             try writer.write(contentsOf: Data((initialized + "\n" + quotaRequest + "\n").utf8))
             guard let response = replies.reply(id: 2) else { return nil }
-            return RemoteQuotaSource.codex(from: response, now: Date())
+            return RemoteQuotaSource.codexResult(from: response, now: Date())
         } catch {
             return nil
         }

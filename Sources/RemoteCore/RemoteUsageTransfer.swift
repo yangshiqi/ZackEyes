@@ -13,11 +13,24 @@ package struct RemoteUsageTransfer {
         let history: [Item]?
 
         package init(observations: [RemoteUsageObservation], now: Date, includeHistory: Bool = true) {
+            let pinned = Dictionary(grouping: observations.filter { $0.pinnedPredecessor == true }, by: \.session)
+            func phase(_ record: RemoteUsageObservation) -> Int {
+                if record.pinnedPredecessor == true { return 1 }
+                if record.baseline != true, pinned[record.session]?.contains(where: {
+                    $0.timestamp == record.timestamp && $0.input == record.input && $0.output == record.output
+                        && $0.cacheRead == record.cacheRead && $0.cacheWrite == record.cacheWrite
+                }) == true { return 0 }
+                return 2
+            }
             let chronological = observations.sorted { left, right in
                 if left.timestamp != right.timestamp { return left.timestamp < right.timestamp }
                 if left.agent != right.agent { return left.agent.rawValue < right.agent.rawValue }
                 if left.session != right.session { return left.session < right.session }
                 if left.agent == .codex {
+                    if pinned[left.session] != nil {
+                        let lhs = phase(left), rhs = phase(right)
+                        if lhs != rhs { return lhs < rhs }
+                    }
                     if left.input + left.output != right.input + right.output {
                         return left.input + left.output < right.input + right.output
                     }
@@ -66,7 +79,12 @@ package struct RemoteUsageTransfer {
             precondition(!items.isEmpty)
             var frame = snapshot
             frame.usageSource = source
-            var count = items.count
+            let countEligible = items.prefix {
+                RemoteFrameCodec.isUsageTimestampEligible($0.record, observedAt: snapshot.observedAt)
+                    && ($0.predecessor.map { RemoteFrameCodec.isUsageTimestampEligible($0, observedAt: snapshot.observedAt) } ?? true)
+            }.count
+            guard countEligible > 0 else { return (try RemoteFrameCodec.encode(snapshot), 0) }
+            var count = countEligible
             while true {
                 frame.usage = observations(prefix: count)
                 do {

@@ -146,8 +146,22 @@ struct UsageLedgerSummary: Codable, Sendable {
         var result = records.filter { $0.kind != .counter }
         let groups = Dictionary(grouping: records.filter { $0.kind == .counter }, by: { $0.session })
         for counters in groups.values {
+            let pinned = Dictionary(grouping: counters.filter { $0.pinnedPredecessor == true }, by: \.date)
+            func phase(_ record: UsageLedgerRecord) -> Int {
+                if record.pinnedPredecessor == true { return 1 }
+                // Keep the actual parent billable if its pinned copy has the same timestamp and counts.
+                if record.baseline != true, pinned[record.date]?.contains(where: {
+                    $0.input == record.input && $0.output == record.output
+                        && $0.cacheRead == record.cacheRead && $0.cacheWrite == record.cacheWrite
+                }) == true { return 0 }
+                return 2
+            }
             let sorted = counters.sorted { left, right in
                 if left.date != right.date { return left.date < right.date }
+                if let pinnedAtDate = pinned[left.date], !pinnedAtDate.isEmpty {
+                    let lhs = phase(left), rhs = phase(right)
+                    if lhs != rhs { return lhs < rhs }
+                }
                 if left.input + left.output != right.input + right.output { return left.input + left.output < right.input + right.output }
                 if (left.baseline == true) != (right.baseline == true) { return right.baseline == true }
                 return left.id < right.id

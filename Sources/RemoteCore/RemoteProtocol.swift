@@ -80,6 +80,7 @@ public struct RemoteSnapshot: Codable, Equatable, Sendable {
     public var codexQuota: RemoteAccountQuota?
     public var usage: [RemoteUsageObservation]?
     public var usageSource: UUID?
+    public var usageIssue: RemoteUsageSourceID.Issue?
     public init(
         version: Int = 1, observedAt: Date, sessions: [RemoteSessionSnapshot], truncated: Bool = false,
         claudeQuota: RemoteAccountQuota? = nil, codexQuota: RemoteAccountQuota? = nil
@@ -145,7 +146,7 @@ public enum RemoteFrameCodec {
         }
         if let usage = snapshot.usage {
             guard usage.count <= RemoteUsageObservation.batchLimit,
-                usage.allSatisfy({ $0.isValid && $0.date <= snapshot.observedAt.addingTimeInterval(300) })
+                usage.allSatisfy({ $0.isValid && isUsageTimestampEligible($0, observedAt: snapshot.observedAt) })
             else { throw RemoteProtocolError.invalidFrame }
         }
         for quota in [snapshot.claudeQuota, snapshot.codexQuota].compactMap({ $0 }) {
@@ -170,6 +171,10 @@ public enum RemoteFrameCodec {
             else { throw RemoteProtocolError.invalidFrame }
         }
     }
+    static func isUsageTimestampEligible(_ observation: RemoteUsageObservation, observedAt: Date) -> Bool {
+        observation.timestamp.rounded(.down) <= observedAt.timeIntervalSince1970.rounded(.down) + 300
+    }
+
     private static func validDate(_ value: Date) -> Bool {
         value.timeIntervalSince1970.isFinite && (946_684_800...4_102_444_800).contains(value.timeIntervalSince1970)
     }

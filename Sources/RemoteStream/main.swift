@@ -90,8 +90,8 @@ let codexDirectory = ProcessInfo.processInfo.environment["CODEX_HOME"].flatMap {
     ?? (NSHomeDirectory() + "/.codex")
 let codexRoot = URL(fileURLWithPath: codexDirectory).appendingPathComponent("sessions")
 var scanner = RemoteTranscriptScanner(claudeRoot: claudeRoot, codexRoot: codexRoot)
-let usageSource = RemoteUsageSourceID.load()
-let tokenUsage = RemoteUsageMonitor(claudeRoot: claudeRoot, codexRoot: codexRoot)
+let usageIdentity = RemoteUsageSourceID.load()
+let tokenUsage = (try? usageIdentity.get()).map { _ in RemoteUsageMonitor(claudeRoot: claudeRoot, codexRoot: codexRoot) }
 let ownExecutable = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
 let codexQuota = CodexQuotaMonitor(configuration: configuration, launcher: ownExecutable)
 let claudeQuota = RemoteClaudeQuotaCache(directory: claudeDirectory.appendingPathComponent(".zackeyes"))
@@ -110,11 +110,12 @@ while true {
         var snapshot = try scanner.snapshot()
         snapshot.claudeQuota = claudeQuota.read(now: snapshot.observedAt)
         snapshot.codexQuota = codexQuota.reading(at: snapshot.observedAt)
-        if let usageSource, let batch = tokenUsage.nextBatch() {
+        if case .failure(let issue) = usageIdentity { snapshot.usageIssue = issue }
+        if let usageSource = try? usageIdentity.get(), let tokenUsage, let batch = tokenUsage.nextBatch() {
             let frame = try batch.frame(snapshot: snapshot, source: usageSource)
             try writeFrame(frame.data)
             tokenUsage.didWrite(frame.count)
-            Thread.sleep(forTimeInterval: 1)
+            Thread.sleep(forTimeInterval: frame.count == 0 ? 5 : 1)
             continue
         }
         try writeFrame(RemoteFrameCodec.encode(snapshot))

@@ -11,21 +11,19 @@ extension UsageArchiveDatabase {
                 agent: sample.agent == .claude ? .claude : .codex,
                 project: sample.project, model: sample.model, date: sample.date,
                 kind: sample.agent == .claude ? .tokens : .counter, input: sample.input, output: sample.output,
-                cacheRead: sample.cacheRead, cacheWrite: sample.cacheWrite, baseline: sample.baseline)
+                cacheRead: sample.cacheRead, cacheWrite: sample.cacheWrite, baseline: sample.baseline, pinnedPredecessor: sample.pinnedPredecessor)
         }
         let today = calendar.startOfDay(for: now)
         let first = calendar.date(byAdding: .day, value: -RemoteUsageObservation.historyDays, to: today) ?? today
         // Explicit Codex baselines are anchors, even years before the reporting window.
         // Dropping one can turn an old cumulative total into billable tokens on resume.
-        let changed = try apply(records: records.filter {
+        let eligible = records.filter {
             $0.date <= now.addingTimeInterval(300)
                 && ($0.date >= first || ($0.kind == .counter && $0.baseline == true))
-        })
-        let dirty = try dirtyDays(calendar: calendar)
-        for day in Set(dirty + changed.map { calendar.startOfDay(for: $0) }).sorted() where day >= first && day < today {
-            try archive(day: day, calendar: calendar)
         }
-        return !changed.isEmpty || dirty.contains { $0 >= first && $0 < today }
+        // A failed daily rebuild rolls back the evidence as well, so a replay
+        // retries the write even when the day did not previously have an archive.
+        return try !apply(records: eligible, remoteArchive: (calendar, first..<today)).isEmpty
     }
 
     func remoteDaily(now: Date, calendar: Calendar, pricing: PricingTable) throws -> [DayUsage] {

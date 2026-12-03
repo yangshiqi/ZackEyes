@@ -152,32 +152,66 @@ package enum CodexUsageHistory {
                   let data = try? handle.read(upToCount: window), data.count == window else { return nil }
             budget -= window
             let lines = data.split(separator: 10, omittingEmptySubsequences: false)
+            var newer: [Counter] = []
             for line in lines.dropFirst(start == 0 ? 0 : 1).reversed() {
-                guard line.count <= 1_048_576, line.range(of: Data("\"token_count\"".utf8)) != nil,
-                      let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
-                      object["type"] as? String == "event_msg",
-                      let payload = object["payload"] as? [String: Any], payload["type"] as? String == "token_count",
-                      let totals = (payload["info"] as? [String: Any])?["total_token_usage"] as? [String: Any],
-                      let input = CodexUsageTotals.decodeCounter(totals["input_tokens"]),
-                      let output = CodexUsageTotals.decodeCounter(totals["output_tokens"]),
-                      let cached = CodexUsageTotals.decodeCounter(totals["cached_input_tokens"] ?? 0),
-                      let writes = CodexUsageTotals.decodeCounter(totals["cache_write_input_tokens"] ?? 0),
-                      let timestamp = object["timestamp"] as? String,
-                      let date = parseDate(timestamp) else { continue }
-                return Baseline(usage: .init(input: input, cached: cached, writes: writes, output: output), date: date)
+                guard let counter = parseCounter(line) else { continue }
+                if CodexUsageTotals.counterKeys.allSatisfy({ counter.fields[$0] != nil }) {
+                    return replay(newer: newer, from: counter)
+                }
+                newer.append(counter)
             }
             if start == 0 {
                 let meta = metadata(in: String(decoding: data, as: UTF8.self))
+                let base: Baseline
                 if let parent = self.reference(meta) {
-                    return resolve(parent, files: files, budget: &budget, visited: &visited)
+                    guard let inherited = resolve(parent, files: files, budget: &budget, visited: &visited)
+                    else { return nil }
+                    base = inherited
+                } else {
+                    guard meta != nil, !hasInheritedHistory(meta) else { return nil }
+                    base = Baseline(usage: .init(input: 0, output: 0), date: .distantPast)
                 }
-                return hasInheritedHistory(meta) || meta == nil ? nil
-                    : Baseline(usage: .init(input: 0, output: 0), date: .distantPast)
+                return replay(newer: newer, from: base)
             }
             window = min(Int(reference.offset), window * 2)
         }
         return nil
     }
+    private struct Counter {
+        let fields: [String: Any]
+        let date: Date
+    }
+
+    private static func parseCounter(_ line: Data.SubSequence) -> Counter? {
+        guard line.count <= 1_048_576, line.range(of: Data("\"token_count\"".utf8)) != nil,
+            let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+            object["type"] as? String == "event_msg",
+            let payload = object["payload"] as? [String: Any], payload["type"] as? String == "token_count",
+            let fields = (payload["info"] as? [String: Any])?["total_token_usage"] as? [String: Any],
+            CodexUsageTotals.update(fields, previous: []) != nil,
+            let timestamp = object["timestamp"] as? String, let date = parseDate(timestamp)
+        else { return nil }
+        return Counter(fields: fields, date: date)
+    }
+
+    private static func replay(newer: [Counter], from oldest: Counter) -> Baseline? {
+        guard let values = CodexUsageTotals.update(oldest.fields, previous: []) else { return nil }
+        let base = Baseline(usage: .init(input: values[0], cached: values[2], writes: values[3], output: values[1]),
+                            date: oldest.date)
+        return replay(newer: newer, from: base)
+    }
+
+    private static func replay(newer: [Counter], from baseline: Baseline) -> Baseline {
+        var values = [baseline.usage.input, baseline.usage.output, baseline.usage.cached, baseline.usage.writes]
+        var date = baseline.date
+        for counter in newer.reversed() {
+            guard let updated = CodexUsageTotals.update(counter.fields, previous: values) else { continue }
+            values = updated
+            date = counter.date
+        }
+        return Baseline(usage: .init(input: values[0], cached: values[2], writes: values[3], output: values[1]), date: date)
+    }
+
     private static func parseDate(_ raw: String) -> Date? {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

@@ -170,7 +170,7 @@ public struct RemoteUsageScanner {
         }
 
         var entry: Entry
-        if let old = previous, key.grew(from: old.key),
+        if let old = previous, agent != .codex || old.parser.hasSessionMetadata, key.grew(from: old.key),
             try anchor(at: 0, count: old.prefix.count) == old.prefix,
             try anchor(at: old.offset - old.boundary.count, count: old.boundary.count) == old.boundary {
             entry = Entry(
@@ -251,6 +251,7 @@ public struct RemoteUsageScanner {
         var model = "Unknown"
         var project = "Unknown"
         var inherited = false
+        var hasSessionMetadata = false
         var predecessor: CodexUsageHistory.Baseline?
         var previous: [Int] = []
         let fractional = ISO8601DateFormatter()
@@ -270,13 +271,13 @@ public struct RemoteUsageScanner {
         mutating func takePredecessor(before record: RemoteUsageObservation) -> RemoteUsageObservation? {
             guard let predecessor else { return nil }
             self.predecessor = nil
-            guard predecessor.date < record.date, predecessor.date != .distantPast else { return nil }
+            guard predecessor.date <= record.date, predecessor.date != .distantPast else { return nil }
             let totals = predecessor.usage
             let stamp = predecessor.date.timeIntervalSince1970
             return RemoteUsageObservation(id: RemoteUsageScanner.identity("baseline:\(record.session):\(stamp)"),
                 session: record.session, agent: .codex, timestamp: stamp, project: record.project,
                 model: record.model, input: totals.input, output: totals.output, cacheRead: totals.cached,
-                cacheWrite: totals.writes, baseline: true)
+                cacheWrite: totals.writes, baseline: true, pinnedPredecessor: true)
         }
 
         mutating func consume(_ line: Data) -> RemoteUsageObservation? {
@@ -291,6 +292,7 @@ public struct RemoteUsageScanner {
                 project = Self.label((owner as NSString).lastPathComponent)
             }
             if type == "session_meta" {
+                hasSessionMetadata = true
                 session = payload?["id"] as? String
                 inherited = payload?["history_base"].map { !($0 is NSNull) } ?? false
                 if let value = payload?["model"] as? String { model = Self.label(value) }
@@ -318,15 +320,11 @@ public struct RemoteUsageScanner {
                 id = (message["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "\(file):\(row)"
                 counts = values
             } else {
-                let keys = ["input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens"]
                 guard event == "token_count", let info = payload?["info"] as? [String: Any],
                     let usage = info["total_token_usage"] as? [String: Any], !usage.isEmpty,
-                    let values = Self.counts(usage, keys: keys, limit: 1_000_000_000_000, previous: previous)
+                    let values = CodexUsageTotals.update(usage, previous: previous)
                 else { return nil }
                 counts = values
-                if !previous.isEmpty && (counts[0] < previous[0] || counts[1] < previous[1]) {
-                    for index in keys.indices where usage[keys[index]] == nil { counts[index] = 0 }
-                }
                 let rawSession = session ?? String(filename.suffix(36))
                 id = "\(rawSession):\(timestamp):\(counts)"
                 baseline = previous.isEmpty && (inherited || counts.contains { $0 > 1_000_000_000 })

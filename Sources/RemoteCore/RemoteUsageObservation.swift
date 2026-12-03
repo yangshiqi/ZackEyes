@@ -13,10 +13,11 @@ public struct RemoteUsageObservation: Codable, Equatable, Sendable {
     public var cacheRead: Int
     public var cacheWrite: Int
     public var baseline: Bool?
+    public var pinnedPredecessor: Bool?
 
     public init(id: String, session: String, agent: RemoteAgent, timestamp: Double,
                 project: String, model: String, input: Int, output: Int, cacheRead: Int = 0,
-                cacheWrite: Int = 0, baseline: Bool? = nil) {
+                cacheWrite: Int = 0, baseline: Bool? = nil, pinnedPredecessor: Bool? = nil) {
         self.id = id
         self.session = session
         self.agent = agent
@@ -28,6 +29,7 @@ public struct RemoteUsageObservation: Codable, Equatable, Sendable {
         self.cacheRead = cacheRead
         self.cacheWrite = cacheWrite
         self.baseline = baseline
+        self.pinnedPredecessor = pinnedPredecessor
     }
 
     public var date: Date { Date(timeIntervalSince1970: timestamp) }
@@ -44,5 +46,6 @@ public struct RemoteUsageObservation: Codable, Equatable, Sendable {
             && (946_684_800...4_102_444_800).contains(timestamp)
             && [input, output, cacheRead, cacheWrite].allSatisfy { (0...limit).contains($0) }
             && (baseline != true || agent == .codex)
+            && (pinnedPredecessor != true || baseline == true)
     }
 }

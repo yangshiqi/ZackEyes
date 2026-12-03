@@ -65,6 +65,9 @@ struct RemoteHostsView: View {
                         Text(status.label).font(.system(size: 11))
                             .foregroundStyle(
                                 status.phase == .failed ? AppColors.attention.color : .secondary)
+                        if let issue = status.usageIssue {
+                            Text(issue.message).font(.system(size: 11)).foregroundStyle(AppColors.attention.color)
+                        }
                         if status.phase == .failed {
                             Link("Troubleshoot SSH", destination: guide.documentationURL)
                                 .font(.system(size: 11))
