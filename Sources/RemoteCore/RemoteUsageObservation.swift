@@ -33,6 +33,7 @@ public struct RemoteUsageObservation: Codable, Equatable, Sendable {
     public var date: Date { Date(timeIntervalSince1970: timestamp) }
     public static let batchLimit = 512
     public static let historyDays = 90
+    package static let livePriorityInterval: TimeInterval = 2 * 86_400
 
     var isValid: Bool {
         let limit = agent == .claude ? 1_000_000_000 : 1_000_000_000_000

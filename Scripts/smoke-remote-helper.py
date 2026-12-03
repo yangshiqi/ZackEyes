@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run on the target architecture, without any Swift toolchain in PATH."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -43,6 +43,14 @@ with tempfile.TemporaryDirectory(prefix='zackeyes-remote-smoke-') as directory:
         'timestamp': datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
         'message': {'id': 'fixture', 'model': 'claude-fixture', 'usage': {'input_tokens': 3, 'output_tokens': 7}},
     }) + '\n')
+    older = datetime.now(timezone.utc) - timedelta(days=7)
+    old_stamp = older.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+    archive = projects / 'archive.jsonl'
+    archive.write_text(''.join(json.dumps({
+        'type': 'assistant', 'sessionId': 'archived', 'timestamp': old_stamp,
+        'message': {'id': f'old-{index}', 'model': 'claude-fixture', 'usage': {'input_tokens': 5, 'output_tokens': 2}},
+    }) + '\n' for index in range(300)))
+    os.utime(archive, (older.timestamp(), older.timestamp()))
     settings = home / '.zackeyes'
     settings.mkdir()
     (settings / 'remote.json').write_text(json.dumps({'codexExecutable': str(codex), 'codexPath': '/usr/bin:/bin'}))
@@ -58,6 +66,10 @@ with tempfile.TemporaryDirectory(prefix='zackeyes-remote-smoke-') as directory:
             for _ in range(4):
                 assert selector.select(timeout=15), 'Missing snapshot'
                 frame = process.stdout.readline(1_048_577)
+                if not frame:
+                    returncode = process.wait(timeout=5)
+                    detail = process.stderr.read(2048).decode(errors='replace')
+                    raise AssertionError(f'Helper exited before a snapshot ({returncode}): {detail}')
                 assert len(frame) <= 1_048_576 and frame.endswith(b'\n'), 'Invalid snapshot framing'
                 snapshot = json.loads(frame)
                 assert snapshot['version'] == 1 and isinstance(snapshot['sessions'], list)
@@ -67,7 +79,8 @@ with tempfile.TemporaryDirectory(prefix='zackeyes-remote-smoke-') as directory:
                     quota_seen = True
                 if snapshot.get('usage'):
                     assert snapshot.get('usage_source')
-                    assert snapshot['usage'][0]['input'] == 3 and snapshot['usage'][0]['output'] == 7
+                    if not usage_seen:
+                        assert snapshot['usage'][0]['input'] == 3 and snapshot['usage'][0]['output'] == 7
                     usage_seen = True
                 if quota_seen and usage_seen:
                     break
@@ -85,7 +98,7 @@ with tempfile.TemporaryDirectory(prefix='zackeyes-remote-smoke-') as directory:
         process.stderr.close()
     assert process.returncode == 0, 'Helper did not stop cleanly'
     marker = Path(directory) / 'codex.pid'
-    with subprocess.Popen([binary, '--stream'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    with subprocess.Popen([binary, '--stream'], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                           env=dict(env, ZACKEYES_SMOKE_PIDFILE=str(marker))) as process:
         try:
             deadline = time.monotonic() + 10
@@ -94,7 +107,10 @@ with tempfile.TemporaryDirectory(prefix='zackeyes-remote-smoke-') as directory:
             launcher, child = map(int, marker.read_text().split())
             assert os.getpgid(child) == launcher
             process.terminate()
-            assert process.wait(timeout=5) == 0, 'Helper did not stop during account refresh'
+            returncode = process.wait(timeout=5)
+            if returncode != 0:
+                error = process.stderr.read(4096).decode(errors='replace')
+                raise AssertionError(f'Helper did not stop during account refresh ({returncode}): {error}')
             for pid in (launcher, child):
                 state = subprocess.run(['/bin/ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True)
                 assert not state.stdout.strip() or state.stdout.strip().startswith('Z'), (

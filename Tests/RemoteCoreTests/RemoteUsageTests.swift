@@ -77,6 +77,60 @@ struct RemoteUsageTests {
         #expect(records.contains { $0.session == child.session && $0.baseline == true && $0.input == 25 })
     }
 
+    @Test func publishesRecentFilesBeforeReadingTheHistoryFiles() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        for daysAgo in [0, 10] {
+            let file = root.appendingPathComponent("fixture-\(daysAgo).jsonl")
+            let date = now.addingTimeInterval(-Double(daysAgo) * 86_400)
+            let stamp = ISO8601DateFormatter().string(from: date)
+            let row = """
+                {"type":"assistant","timestamp":"\(stamp)","message":{"id":"message-\(daysAgo)","usage":{"input_tokens":3,"output_tokens":2}}}
+                """ + "\n"
+            try Data(row.utf8).write(to: file)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+        }
+        var recent: [RemoteUsageObservation] = []
+        var scanner = RemoteUsageScanner(claudeRoot: root, codexRoot: root.appendingPathComponent("none"))
+        let all = scanner.scan(now: now) { recent = $0 }
+        #expect(recent.map(\.date) == [now])
+        #expect(all.count == 2)
+    }
+
+    @Test func growingFileResumesAtCompleteLineAndReplacementResetsTheParser() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("session.jsonl")
+        let timestamp = ISO8601DateFormatter().string(from: now)
+        func row(_ id: String, tokens: Int) -> String {
+            """
+            {"type":"assistant","timestamp":"\(timestamp)","message":{"id":"\(id)","model":"test","usage":{"input_tokens":\(tokens),"output_tokens":2}}}
+            """
+        }
+        let usage = row("new", tokens: 8)
+        let prefix = String(repeating: "{\"type\":\"unrelated\",\"content\":\"ignored\"}\n", count: 8_000)
+        let original = prefix + row("saved", tokens: 4) + "\n" + String(usage.prefix(50))
+        try Data(original.utf8).write(to: file)
+        try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: file.path)
+        var scanner = RemoteUsageScanner(claudeRoot: root, codexRoot: root.appendingPathComponent("none"))
+        #expect(scanner.scan(now: now).map(\.input) == [4])
+        #expect(scanner.bytesRead > 256_000)
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data((String(usage.dropFirst(50)) + "\n").utf8))
+        try handle.close()
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(1)], ofItemAtPath: file.path)
+        #expect(scanner.scan(now: now).map(\.input).sorted() == [4, 8])
+        #expect(scanner.bytesRead < 4_096)
+
+        let replacement = row("replacement", tokens: 6) + "\n"
+        try Data(replacement.utf8).write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(2)], ofItemAtPath: file.path)
+        #expect(scanner.scan(now: now).map(\.input) == [6])
+    }
+
     @Test func collectsMetadataFromBothAgentsAndKeepsUnfinishedLinesPrivate() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

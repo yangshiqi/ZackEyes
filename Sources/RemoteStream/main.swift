@@ -65,6 +65,11 @@ guard arguments == ["--stream"] else {
 signal(SIGPIPE, SIG_IGN)
 signal(SIGTERM, SIG_IGN)
 signal(SIGHUP, SIG_IGN)
+#if os(Linux)
+    // Prime the static Foundation UTC cache before either transcript scanner
+    // creates its first ISO8601 formatter on a separate thread.
+    _ = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: 0))
+#endif
 func writeFrame(_ data: Data) throws {
     try data.withUnsafeBytes { bytes in
         var offset = 0
@@ -106,17 +111,13 @@ while true {
         snapshot.claudeQuota = claudeQuota.read(now: snapshot.observedAt)
         snapshot.codexQuota = codexQuota.reading(at: snapshot.observedAt)
         if let usageSource, let batch = tokenUsage.nextBatch() {
-            snapshot.usageSource = usageSource
-            snapshot.usage = batch
+            let frame = try batch.frame(snapshot: snapshot, source: usageSource)
+            try writeFrame(frame.data)
+            tokenUsage.didWrite(frame.count)
+            Thread.sleep(forTimeInterval: 1)
+            continue
         }
-        let frame: Data
-        do {
-            frame = try RemoteFrameCodec.encode(snapshot)
-        } catch RemoteProtocolError.oversizedFrame where snapshot.usage != nil {
-            snapshot.usage = nil
-            frame = try RemoteFrameCodec.encode(snapshot)
-        }
-        try writeFrame(frame)
+        try writeFrame(RemoteFrameCodec.encode(snapshot))
     } catch {
         codexQuota.stop()
         // Broken stdout means the SSH consumer has gone away. Other failures

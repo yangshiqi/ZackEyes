@@ -15,9 +15,12 @@ extension UsageArchiveDatabase {
         }
         let today = calendar.startOfDay(for: now)
         let first = calendar.date(byAdding: .day, value: -RemoteUsageObservation.historyDays, to: today) ?? today
-        // A short boundary window allows Codex predecessor counters to seed day one.
-        let baselineStart = first.addingTimeInterval(-3 * 86_400)
-        let changed = try apply(records: records.filter { $0.date >= baselineStart && $0.date <= now.addingTimeInterval(300) })
+        // Explicit Codex baselines are anchors, even years before the reporting window.
+        // Dropping one can turn an old cumulative total into billable tokens on resume.
+        let changed = try apply(records: records.filter {
+            $0.date <= now.addingTimeInterval(300)
+                && ($0.date >= first || ($0.kind == .counter && $0.baseline == true))
+        })
         let dirty = try dirtyDays(calendar: calendar)
         for day in Set(dirty + changed.map { calendar.startOfDay(for: $0) }).sorted() where day >= first && day < today {
             try archive(day: day, calendar: calendar)

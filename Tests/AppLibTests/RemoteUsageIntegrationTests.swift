@@ -33,6 +33,30 @@ import Testing
         #expect(live.last?.cacheReadTokens == 1)
     }
 
+    @Test func aPredecessorBeforeTheHistoryWindowRepairsAResumedThread() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let db = UsageArchiveDatabase(url: directory.appendingPathComponent("archive.sqlite"))
+        let now = Date(timeIntervalSince1970: 1_700_044_000)
+        let calendar = Calendar(identifier: .gregorian)
+        let yesterday = calendar.startOfDay(for: now).addingTimeInterval(-3600)
+        let host = UUID()
+        let old = RemoteUsageObservation(id: "old", session: "thread", agent: .codex,
+            timestamp: now.timeIntervalSince1970 - 180 * 86_400, project: "App", model: "gpt",
+            input: 10_000, output: 2_000, cacheRead: 500, baseline: true)
+        let resumed = RemoteUsageObservation(id: "resumed", session: "thread", agent: .codex,
+            timestamp: yesterday.timeIntervalSince1970, project: "App", model: "gpt",
+            input: 10_010, output: 2_003, cacheRead: 502)
+        _ = try await db.applyRemote([resumed], host: host, now: now, calendar: calendar)
+        _ = try await db.applyRemote([old, resumed], host: host, now: now, calendar: calendar)
+        _ = try await db.applyRemote([old, resumed], host: host, now: now, calendar: calendar)
+        let report = try await db.summary(days: 7, now: now, calendar: calendar)
+        #expect(report.totalTokens == 11)
+        let today = calendar.date(byAdding: .day, value: 1, to: yesterday)!
+        let live = try await db.remoteDaily(now: today, calendar: calendar, pricing: .empty)
+        #expect(live.reduce(0) { $0 + $1.totalTokens } == 11)
+    }
+
     @Test func displayedConsumptionCombinesMachinesWithoutReplacingLocalData() {
         let day = Date()
         let local = [DayUsage(dayStart: day, claudeTokens: 10, claudeCostUSD: 1, inputTokens: 10)]

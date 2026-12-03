@@ -1,38 +1,33 @@
 import Foundation
 import RemoteCore
 
-/// The transcript scan can take longer than a session heartbeat. Publish bounded, repeatable
-/// batches in oldest-first order so the receiver gets predecessors before cumulative counters.
+/// Keep transcript parsing off the heartbeat loop. The sender commits each
+/// bounded batch only after its frame has been written.
 final class RemoteUsageMonitor: @unchecked Sendable {
     private let lock = NSLock()
-    private var updates: [RemoteUsageObservation]?
-    private var records: [RemoteUsageObservation] = []
-    private var offset = 0
+    private var transfer = RemoteUsageTransfer()
 
     init(claudeRoot: URL, codexRoot: URL) {
         DispatchQueue(label: "zackeyes.remote.usage", qos: .utility).async { [self] in
             var scanner = RemoteUsageScanner(claudeRoot: claudeRoot, codexRoot: codexRoot)
             while true {
-                let observations = Array(scanner.scan().reversed())
-                lock.withLock { updates = observations }
+                let now = Date()
+                let observations = scanner.scan(now: now) { recent in
+                    let prepared = RemoteUsageTransfer.Prepared(observations: recent, now: now, includeHistory: false)
+                    self.lock.withLock { self.transfer.offer(prepared) }
+                }
+                let prepared = RemoteUsageTransfer.Prepared(observations: observations, now: now)
+                lock.withLock { transfer.offer(prepared) }
                 Thread.sleep(forTimeInterval: 45)
             }
         }
     }
 
-    func nextBatch() -> [RemoteUsageObservation]? {
-        lock.withLock {
-            if offset >= records.count {
-                guard let updates else { return nil }
-                records = updates
-                self.updates = nil
-                offset = 0
-            }
-            guard offset < records.count else { return nil }
-            let end = min(records.count, offset + 256)
-            let batch = Array(records[offset..<end])
-            offset = end
-            return batch
-        }
+    func nextBatch() -> RemoteUsageTransfer.Batch? {
+        lock.withLock { transfer.next() }
+    }
+
+    func didWrite(_ count: Int) {
+        lock.withLock { transfer.didWrite(count) }
     }
 }

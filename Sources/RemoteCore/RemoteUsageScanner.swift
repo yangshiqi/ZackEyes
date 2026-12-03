@@ -16,20 +16,36 @@ public struct RemoteUsageScanner {
         let inode: UInt64
         let device: UInt64
         let size: Int
+
+        func grew(from old: Self) -> Bool {
+            device == old.device && inode == old.inode && size > old.size && modified >= old.modified
+        }
     }
     private struct Entry {
         let key: FileKey
-        let records: [RemoteUsageObservation]
+        var parser: Parser
+        var records: [RemoteUsageObservation] = []
+        var prior: RemoteUsageObservation?
+        var offset = 0
+        var skippingOversized = false
+        var prefix = Data()
+        var boundary = Data()
+        let needsBaseline: Bool
     }
+    private typealias Inheritance = (baseline: CodexUsageHistory.Baseline?, missing: Bool)
     private let roots: [(URL, RemoteAgent)]
     private var cache: [URL: Entry] = [:]
+    package private(set) var bytesRead = 0
     private static let maximumRecords = 100_000
 
     public init(claudeRoot: URL, codexRoot: URL) {
         roots = [(claudeRoot, .claude), (codexRoot, .codex)]
     }
 
-    public mutating func scan(now: Date = Date()) -> [RemoteUsageObservation] {
+    public mutating func scan(
+        now: Date = Date(), onRecent: (([RemoteUsageObservation]) -> Void)? = nil
+    ) -> [RemoteUsageObservation] {
+        bytesRead = 0
         // Extra boundary day so the client's calendar can include all 90 completed days.
         let cutoff = now.addingTimeInterval(-Double(RemoteUsageObservation.historyDays + 2) * 86_400)
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
@@ -49,35 +65,45 @@ public struct RemoteUsageScanner {
         var codexIndex: [String: URL]?
         var updated: [URL: Entry] = [:]
         var records: [String: RemoteUsageObservation] = [:]
+        let recentCutoff = now.addingTimeInterval(-RemoteUsageObservation.livePriorityInterval)
+        var recentPublished = false
         for (file, agent, modified) in files.sorted(by: {
             $0.2 == $1.2 ? $0.0.path < $1.0.path : $0.2 > $1.2
         }) {
+            if !recentPublished, modified < recentCutoff {
+                recentPublished = true
+                if !records.isEmpty { onRecent?(Array(records.values)) }
+            }
             var info = stat()
             guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
                 (1...256 * 1024 * 1024).contains(info.st_size)
             else { continue }
             let key = FileKey(modified: modified, inode: UInt64(info.st_ino), device: UInt64(info.st_dev), size: Int(info.st_size))
-            let entry: Entry
-            if let previous = cache[file], previous.key == key {
-                entry = previous
-                updated[file] = entry
-            } else {
-                var inherited: CodexUsageHistory.Baseline?
-                var needsBaseline = false
-                if agent == .codex, let metadata = CodexUsageHistory.metadata(inFile: file),
-                    let reference = CodexUsageHistory.reference(metadata) {
-                    if codexIndex == nil, let root = roots.first(where: { $0.1 == .codex })?.0 {
-                        codexIndex = CodexUsageHistory.fileIndex(root: root)
-                    }
-                    inherited = CodexUsageHistory.resolve(reference, files: codexIndex ?? [:])
-                    needsBaseline = inherited == nil
+            func inheritance() -> Inheritance {
+                guard agent == .codex, let metadata = CodexUsageHistory.metadata(inFile: file),
+                    let reference = CodexUsageHistory.reference(metadata)
+                else { return (nil, false) }
+                if codexIndex == nil, let root = roots.first(where: { $0.1 == .codex })?.0 {
+                    codexIndex = CodexUsageHistory.fileIndex(root: root)
                 }
-                guard let parsed = try? Self.read(file, agent: agent, key: key, cutoff: cutoff, inherited: inherited)
-                else { continue }
-                entry = Entry(key: key, records: parsed)
-                if !needsBaseline { updated[file] = entry }
+                let baseline = CodexUsageHistory.resolve(reference, files: codexIndex ?? [:])
+                return (baseline, baseline == nil)
             }
-            var earlier: RemoteUsageObservation?
+            var previous = cache[file]
+            let retried = previous?.needsBaseline == true ? inheritance() : nil
+            if retried?.baseline != nil { previous = nil }
+            let entry: Entry
+            if let previous, previous.key == key {
+                entry = previous
+            } else {
+                guard let parsed = try? Self.read(
+                    file, agent: agent, key: key, cutoff: cutoff, previous: previous,
+                    inheritance: { retried ?? inheritance() }, bytesRead: &bytesRead)
+                else { continue }
+                entry = parsed
+            }
+            updated[file] = entry
+            var earlier = entry.prior
             for record in entry.records where record.date <= now.addingTimeInterval(300) {
                 if record.date < cutoff {
                     if agent == .codex && (earlier.map { record.timestamp > $0.timestamp } ?? true) { earlier = record }
@@ -123,27 +149,48 @@ public struct RemoteUsageScanner {
     }
 
     private static func read(
-        _ file: URL, agent: RemoteAgent, key: FileKey, cutoff: Date, inherited: CodexUsageHistory.Baseline?
-    ) throws -> [RemoteUsageObservation] {
+        _ file: URL, agent: RemoteAgent, key: FileKey, cutoff: Date, previous: Entry?,
+        inheritance: () -> Inheritance, bytesRead: inout Int
+    ) throws -> Entry? {
         let descriptor = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard descriptor >= 0 else { return [] }
+        guard descriptor >= 0 else { return nil }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? handle.close() }
         var info = stat()
         guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-            key.device == UInt64(info.st_dev), key.inode == UInt64(info.st_ino)
-        else { return [] }
+            key.device == UInt64(info.st_dev), key.inode == UInt64(info.st_ino), info.st_size >= key.size
+        else { return nil }
 
-        var parser = Parser(agent: agent, file: Self.identity(file.path),
-                            filename: file.deletingPathExtension().lastPathComponent, predecessor: inherited)
-        var result: [RemoteUsageObservation] = []
-        var prior: RemoteUsageObservation?
+        func anchor(at offset: Int, count: Int) throws -> Data {
+            guard count > 0 else { return Data() }
+            try handle.seek(toOffset: UInt64(offset))
+            let data = try handle.read(upToCount: count) ?? Data()
+            bytesRead += data.count
+            return data
+        }
+
+        var entry: Entry
+        if let old = previous, key.grew(from: old.key),
+            try anchor(at: 0, count: old.prefix.count) == old.prefix,
+            try anchor(at: old.offset - old.boundary.count, count: old.boundary.count) == old.boundary {
+            entry = Entry(
+                key: key, parser: old.parser, records: old.records, prior: old.prior, offset: old.offset,
+                skippingOversized: old.skippingOversized, prefix: old.prefix, needsBaseline: old.needsBaseline)
+        } else {
+            let inherited = inheritance()
+            entry = Entry(key: key, parser: Parser(agent: agent, file: Self.identity(file.path),
+                filename: file.deletingPathExtension().lastPathComponent, predecessor: inherited.baseline),
+                prefix: try anchor(at: 0, count: min(key.size, 1024)), needsBaseline: inherited.missing)
+        }
+
+        try handle.seek(toOffset: UInt64(entry.offset))
         var buffered = Data()
-        var skipping = false
-        var remaining = key.size
+        var skipping = entry.skippingOversized
+        var readOffset = entry.offset
         let maxLine = 1_048_576
-        while remaining > 0, let chunk = try handle.read(upToCount: min(remaining, 65_536)), !chunk.isEmpty {
-            remaining -= chunk.count
+        while readOffset < key.size, let chunk = try handle.read(upToCount: min(key.size - readOffset, 65_536)),
+            !chunk.isEmpty {
+            bytesRead += chunk.count
             var start = chunk.startIndex
             while start < chunk.endIndex {
                 let newline = chunk[start...].firstIndex(of: 10)
@@ -158,28 +205,35 @@ public struct RemoteUsageScanner {
                     buffered.removeAll(keepingCapacity: true)
                     skipping = false
                     start = end + 1
+                    entry.offset = readOffset + start - chunk.startIndex
                 }
-                guard !skipping, let record = parser.consume(buffered), record.isValid else { continue }
-                if let seed = parser.takePredecessor(before: record), seed.isValid {
-                    if seed.date >= cutoff { result.append(seed) }
-                    else { prior = seed }
+                guard !skipping, let record = entry.parser.consume(buffered), record.isValid else { continue }
+                if let seed = entry.parser.takePredecessor(before: record), seed.isValid {
+                    if seed.date >= cutoff { entry.records.append(seed) }
+                    else { entry.prior = seed }
                 }
                 if record.date >= cutoff {
-                    if result.count >= 32_768 {
+                    if entry.records.count >= 32_768 {
                         if agent == .codex {
-                            prior = result[4095]
-                            prior?.baseline = true
+                            entry.prior = entry.records[4095]
+                            entry.prior?.baseline = true
                         }
-                        result.removeFirst(4096)
+                        entry.records.removeFirst(4096)
                     }
-                    result.append(record)
-                } else if agent == .codex, prior.map({ $0.timestamp < record.timestamp }) ?? true {
-                    prior = record
+                    entry.records.append(record)
+                } else if agent == .codex, entry.prior.map({ $0.timestamp < record.timestamp }) ?? true {
+                    entry.prior = record
                 }
             }
+            readOffset += chunk.count
         }
-        if let prior, !result.isEmpty { result.append(prior) }
-        return result
+        // A partial normal line is re-read once its terminator arrives. An oversized
+        // line can never be parsed, so continue skipping it from the last byte seen.
+        if skipping { entry.offset = readOffset }
+        entry.skippingOversized = skipping
+        let boundaryLength = min(entry.offset, 128)
+        entry.boundary = try anchor(at: entry.offset - boundaryLength, count: boundaryLength)
+        return entry
     }
 
     // Stable opaque identifier for files/messages without sending their paths or raw IDs.
