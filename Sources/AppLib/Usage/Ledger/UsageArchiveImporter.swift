@@ -10,7 +10,7 @@ actor UsageArchiveImporter {
         var parsedBytes = 0
         var rejected = 0
     }
-    static let counterVersion = 3
+    static let counterVersion = 4
     private struct Cursor: Codable {
         var counterVersion: Int? = nil
         var historyIncomplete: Bool? = nil
@@ -89,8 +89,9 @@ actor UsageArchiveImporter {
     private let codexRoot: URL?
     private var historyFiles: [String: URL]?
     private var indexedRoot: URL?
+    private var paginatedSessions: Set<String>?
 
-    func beginRun() { historyFiles = nil; indexedRoot = nil }
+    func beginRun() { historyFiles = nil; indexedRoot = nil; paginatedSessions = nil }
 
     private func resolveHistory(_ reference: CodexUsageHistory.Reference, near file: URL) -> CodexUsageHistory.Baseline? {
         let root = codexRoot ?? file.deletingLastPathComponent()
@@ -129,7 +130,11 @@ actor UsageArchiveImporter {
         let previousFullCoverage = cursor?.fullCoverage ?? false
         if agent == .codex, !legacy, let saved = cursor, saved.counterVersion != Self.counterVersion {
             let meta = CodexUsageHistory.metadata(inFile: url)
-            if saved.rejected > 0 || CodexUsageHistory.hasInheritedHistory(meta) {
+            if paginatedSessions == nil { paginatedSessions = try await database.paginatedCounterSessions() }
+            // A tracked parent may share a legacy row with the page and must
+            // independently confirm its observations during the same upgrade.
+            let sharesPaginatedSession = saved.state.map { paginatedSessions?.contains($0.session) == true } ?? false
+            if saved.rejected > 0 || CodexUsageHistory.hasInheritedHistory(meta) || sharesPaginatedSession {
                 cursor = nil
             } else {
                 cursor?.counterVersion = Self.counterVersion

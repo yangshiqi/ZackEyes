@@ -115,6 +115,37 @@ struct RemoteUsageTests {
         #expect(all.count == 2)
     }
 
+    @Test func retainsBothSeedsWhenDistinctOffsetsResolveToOneCounter() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let parent = UUID().uuidString.lowercased()
+        let stamp = "2023-11-14T22:13:20.001Z"
+        func counter(_ input: Int) -> String {
+            """
+            {"type":"event_msg","timestamp":"\(stamp)","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":\(input),"output_tokens":0}}}}
+
+            """
+        }
+        let prefix = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"\(parent)\"}}\n" + counter(10)
+        let base = prefix + "{\"type\":\"metadata\"}\n"
+        let inputs = [(parent, base)] + [prefix.utf8.count, base.utf8.count].enumerated().map { index, offset in
+            let header = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"\(parent)\",\"history_base\":{\"thread_id\":\"\(parent)\",\"end_byte_offset\":\(offset)}}}\n"
+            return (UUID().uuidString, header + counter(15 + index * 2))
+        }
+        for (id, contents) in inputs {
+            let file = root.appendingPathComponent("rollout-\(id).jsonl")
+            try contents.write(to: file, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: file.path)
+        }
+        var scanner = RemoteUsageScanner(claudeRoot: root.appendingPathComponent("none"), codexRoot: root)
+        let records = scanner.scan(now: now)
+        let seeds = records.filter { $0.pinnedPredecessor == true }
+        #expect(seeds.count == 2)
+        #expect(Set(seeds.map(\.id)).count == 2)
+        #expect(Set(seeds.compactMap(\.counterSegment)) == Set(records.filter { $0.input > 10 }.compactMap(\.counterSegment)))
+    }
+
     @Test func growingFileResumesAtCompleteLineAndReplacementResetsTheParser() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

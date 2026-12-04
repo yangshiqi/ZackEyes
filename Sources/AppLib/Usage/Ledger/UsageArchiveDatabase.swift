@@ -93,6 +93,9 @@ actor UsageArchiveDatabase {
             try execute(
                 "CREATE INDEX IF NOT EXISTS observation_interval_window ON observations(end,date) WHERE end IS NOT NULL"
             )
+            try execute("""
+                CREATE TABLE IF NOT EXISTS counter_aliases(id TEXT, session TEXT, PRIMARY KEY(id,session))
+                """)
             _ = try query("PRAGMA journal_mode=WAL")
             try execute("PRAGMA synchronous=FULL")
             try execute("PRAGMA cache_size=-8192")
@@ -162,6 +165,15 @@ actor UsageArchiveDatabase {
         return try !query("SELECT 1 FROM sources WHERE CASE WHEN json_valid(body) THEN json_extract(body,'$.historyIncomplete') ELSE 0 END = 1 LIMIT 1").isEmpty
     }
 
+    func paginatedCounterSessions() throws -> Set<String> {
+        try openDatabase()
+        let rows = try query("""
+            SELECT DISTINCT json_extract(body, '$.state.session') FROM sources
+            WHERE CASE WHEN json_valid(body) THEN json_type(body, '$.state.needsInheritedBaseline') IS NOT NULL ELSE 0 END
+            """)
+        return Set(rows.compactMap { $0.first.flatMap { String(data: $0, encoding: .utf8) } })
+    }
+
     func metadata(_ key: String) throws -> Data? {
         try openDatabase()
         return try query("SELECT body FROM metadata WHERE key=?", [.text(key)]).first?.first
@@ -181,33 +193,53 @@ actor UsageArchiveDatabase {
         try Task.checkCancellation()
         try execute("BEGIN IMMEDIATE")
         do {
-            for record in records {
-                let old = try query("SELECT body FROM observations WHERE id=?", [.text(record.id)]).first?.first.map {
+            func observation(id: String) throws -> UsageLedgerRecord? {
+                try query("SELECT body FROM observations WHERE id=?", [.text(id)]).first?.first.map {
                     try JSONDecoder().decode(UsageLedgerRecord.self, from: $0)
                 }
-                if let old, !record.supersedes(old) { continue }
-                for changed in [old, record].compactMap({ $0 }) {
-                    changedDates.insert(changed.date)
-                    try execute(
-                        "UPDATE archives SET dirty=1 WHERE start<=? AND end>?",
-                        [
-                            .number((changed.end ?? changed.date).timeIntervalSince1970),
-                            .number(changed.date.timeIntervalSince1970),
-                        ])
-                    if changed.kind == .counter {
-                        let successor = try query(
-                            "SELECT date FROM observations WHERE session=? AND kind='counter' AND date>? ORDER BY date LIMIT 1",
-                            [.text(changed.counterSession), .number(changed.date.timeIntervalSince1970)])
-                        if let bytes = successor.first?.first, let text = String(data: bytes, encoding: .utf8),
-                            let stamp = Double(text)
-                        {
-                            changedDates.insert(Date(timeIntervalSince1970: stamp))
-                            try execute(
-                                "UPDATE archives SET dirty=1 WHERE start<=? AND end>?",
-                                [.number(stamp), .number(stamp)])
-                        }
+            }
+
+            func invalidate(_ changed: UsageLedgerRecord) throws {
+                changedDates.insert(changed.date)
+                try execute(
+                    "UPDATE archives SET dirty=1 WHERE start<=? AND end>?",
+                    [
+                        .number((changed.end ?? changed.date).timeIntervalSince1970),
+                        .number(changed.date.timeIntervalSince1970),
+                    ])
+                if changed.kind == .counter {
+                    let successor = try query(
+                        "SELECT date FROM observations WHERE session=? AND kind='counter' AND date>? ORDER BY date LIMIT 1",
+                        [.text(changed.counterSession), .number(changed.date.timeIntervalSince1970)])
+                    if let bytes = successor.first?.first, let text = String(data: bytes, encoding: .utf8),
+                        let stamp = Double(text)
+                    {
+                        changedDates.insert(Date(timeIntervalSince1970: stamp))
+                        try execute(
+                            "UPDATE archives SET dirty=1 WHERE start<=? AND end>?",
+                            [.number(stamp), .number(stamp)])
                     }
                 }
+            }
+
+            for record in records {
+                if record.kind == .counter, record.counterIdentity == nil, record.legacyCounterIdentity == nil,
+                    try !query("SELECT 1 FROM counter_aliases WHERE id=? AND session=?",
+                        [.text(record.id), .text(record.session)]).isEmpty {
+                    continue
+                }
+                let old = try observation(id: record.id)
+                if let old, !record.supersedes(old) { continue }
+                if let legacyID = record.legacyCounterIdentity {
+                    try execute("INSERT OR IGNORE INTO counter_aliases VALUES(?,?)", [.text(legacyID), .text(record.session)])
+                    if let legacy = try observation(id: legacyID), legacy.kind == .counter,
+                        legacy.session == record.session, legacy.counterIdentity == nil, legacy.legacyCounterIdentity == nil {
+                        try invalidate(legacy)
+                        try execute("DELETE FROM observations WHERE id=?", [.text(legacyID)])
+                    }
+                }
+                if let old { try invalidate(old) }
+                try invalidate(record)
                 try execute(
                     "INSERT OR REPLACE INTO observations VALUES(?,?,?,?,?,?)",
                     [

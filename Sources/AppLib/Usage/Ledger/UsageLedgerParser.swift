@@ -76,6 +76,10 @@ enum UsageLedgerParser {
                 record.baseline = true
                 record.pinnedPredecessor = true
                 record.counterSegment = state.counterSegment
+                if let segment = state.counterSegment {
+                    record.legacyCounterIdentity = record.id
+                    record.id = UsageLedgerRecord.identity("\(record.id):\(segment)")
+                }
                 state.inheritedBaseline = record
                 state.inheritedCounterKey = "\(session):counter:\(inherited.date.timeIntervalSince1970):\(u.input):\(u.output):\(u.cached):\(u.writes)"
             }
@@ -109,20 +113,28 @@ enum UsageLedgerParser {
             state.previousTotals = previousTotals
         }
 
+        @discardableResult
         func emit(
             _ kind: UsageLedgerRecord.Kind, key: String, at: Date, end: Date? = nil,
             input: Int = 0, output: Int = 0, read: Int = 0, write: Int = 0, tool: String? = nil
-        ) {
-            let id = UsageLedgerRecord.identity("\(agent.rawValue):\(key)")
+        ) -> String {
+            let unscoped = UsageLedgerRecord.identity("\(agent.rawValue):\(key)")
+            let segment = kind == .counter ? state.counterSegment : nil
+            let id = segment.map { UsageLedgerRecord.identity("\(agent.rawValue):\(key):\($0)") } ?? unscoped
             var record = UsageLedgerRecord(
                 id: id, session: session, agent: agent, project: project, model: model,
                 date: at, kind: kind, input: input, output: output, cacheRead: read,
                 cacheWrite: write, tool: tool, end: end)
             if kind == .counter {
                 record.baseline = false
-                record.counterSegment = state.counterSegment
+                record.counterSegment = segment
+                if state.needsInheritedBaseline == nil || segment != nil {
+                    record.counterIdentity = key == state.inheritedCounterKey ? id : unscoped
+                    if segment != nil { record.legacyCounterIdentity = unscoped }
+                }
             }
             if out[id].map({ record.supersedes($0) }) ?? true { out[id] = record }
+            return id
         }
         func interval(_ start: Date, _ finish: Date, wait: Bool = false) {
             guard finish > start else { return }
@@ -299,28 +311,24 @@ enum UsageLedgerParser {
                     if let gap {
                         let identity = keys.map { String(gap.values[$0, default: 0]) }.joined(separator: ":")
                         let key = "\(session):gap-baseline:\(gap.date.timeIntervalSince1970):\(identity)"
-                        emit(.counter, key: key, at: gap.date,
+                        let id = emit(.counter, key: key, at: gap.date,
                              input: gap.values["input_tokens", default: 0], output: gap.values["output_tokens", default: 0],
                              read: gap.values["cached_input_tokens", default: 0], write: gap.values["cache_write_input_tokens", default: 0])
-                        out[UsageLedgerRecord.identity("\(agent.rawValue):\(key)")]?.baseline = true
+                        out[id]?.baseline = true
                     }
                     previousTotals = current
                     // Persist cumulative evidence, not predecessor-dependent deltas:
                     // partial/copy prefixes merge before the summary differences it.
                     let identity = keys.map { String(current[$0, default: 0]) }.joined(separator: ":")
-                    var counterKey = "\(session):counter:\(at.timeIntervalSince1970):\(identity)"
-                    if counterKey == state.inheritedCounterKey, let segment = state.counterSegment {
-                        counterKey += ":\(segment)"
-                    }
-                    emit(
+                    let counterKey = "\(session):counter:\(at.timeIntervalSince1970):\(identity)"
+                    let id = emit(
                         .counter, key: counterKey, at: at,
                         input: current["input_tokens", default: 0], output: current["output_tokens", default: 0],
                         read: current["cached_input_tokens", default: 0],
                         write: current["cache_write_input_tokens", default: 0])
                     if initialBaseline {
                         // Establish a non-billable baseline when ancestors are unavailable.
-                        let key = UsageLedgerRecord.identity("\(agent.rawValue):\(counterKey)")
-                        out[key]?.baseline = true
+                        out[id]?.baseline = true
                         state.needsInheritedBaseline = false
                         onIssue?()
                     }

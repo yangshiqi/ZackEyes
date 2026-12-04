@@ -12,7 +12,9 @@ extension UsageArchiveDatabase {
                 project: sample.project, model: sample.model, date: sample.date,
                 kind: sample.agent == .claude ? .tokens : .counter, input: sample.input, output: sample.output,
                 cacheRead: sample.cacheRead, cacheWrite: sample.cacheWrite, baseline: sample.baseline,
-                pinnedPredecessor: sample.pinnedPredecessor, counterSegment: sample.counterSegment)
+                pinnedPredecessor: sample.pinnedPredecessor, counterSegment: sample.counterSegment,
+                counterIdentity: sample.counterIdentity.map { UsageLedgerRecord.identity("remote:\(host):codex:\($0)") },
+                legacyCounterIdentity: sample.legacyCounterIdentity.map { UsageLedgerRecord.identity("remote:\(host):codex:\($0)") })
         }
         let today = calendar.startOfDay(for: now)
         let first = calendar.date(byAdding: .day, value: -RemoteUsageObservation.historyDays, to: today) ?? today

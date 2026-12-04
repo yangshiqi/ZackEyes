@@ -145,6 +145,10 @@ struct UsageLedgerSummary: Codable, Sendable {
     static func normalizedTokens(_ records: [UsageLedgerRecord]) -> [UsageLedgerRecord] {
         var result = records.filter { $0.kind != .counter }
         let groups = Dictionary(grouping: records.filter { $0.kind == .counter }, by: \.counterSession)
+        let shared = Set(records.compactMap { record in
+            record.counterSegment != nil && record.counterIdentity != record.id ? record.counterIdentity : nil
+        })
+        var sharedDeltas: [String: UsageLedgerRecord] = [:]
         for counters in groups.values {
             let sorted = counters.sorted { left, right in
                 if left.date != right.date { return left.date < right.date }
@@ -176,26 +180,39 @@ struct UsageLedgerSummary: Codable, Sendable {
                 let output = max(0, counter.output - previous.output)
                 let read = max(0, counter.cacheRead - previous.read)
                 let write = max(0, counter.cacheWrite - previous.write)
-                if input + output + read + write == 0 {
-                    previous = (counter.input, counter.output, counter.cacheRead, counter.cacheWrite)
-                    continue
-                }
                 var delta = counter
                 delta.kind = .tokens
                 delta.baseline = nil
                 delta.counterSegment = nil
+                delta.counterIdentity = nil
+                delta.legacyCounterIdentity = nil
                 delta.input = max(0, input - read - write)
                 delta.output = output
                 delta.cacheRead = read
                 delta.cacheWrite = write
                 if delta.isValid {
                     previous = (counter.input, counter.output, counter.cacheRead, counter.cacheWrite)
-                    result.append(delta)
+                    if let identity = counter.counterIdentity, shared.contains(identity) {
+                        // Copies anchor each segment. Prefer the delta with the closest
+                        // valid predecessor so a copy with less history cannot inflate it.
+                        let total = delta.tokens + delta.cacheRead
+                        if let old = sharedDeltas[identity] {
+                            let oldTotal = old.tokens + old.cacheRead
+                            if total < oldTotal || (total == oldTotal && delta.id < old.id) {
+                                sharedDeltas[identity] = delta
+                            }
+                        } else {
+                            sharedDeltas[identity] = delta
+                        }
+                    } else if input + output + read + write > 0 {
+                        result.append(delta)
+                    }
                 } else {
                     pending = counter
                 }
             }
         }
+        result.append(contentsOf: sharedDeltas.values.filter { $0.tokens + $0.cacheRead > 0 })
         return result
     }
 

@@ -103,6 +103,48 @@ import Testing
         #expect(try await db.summary(days: 1, now: firstDay, calendar: calendar).totalTokens == 0)
     }
 
+    @Test func remoteReplayRetiresLegacySeedAndKeepsBothCounterSegments() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let db = UsageArchiveDatabase(url: directory.appendingPathComponent("archive.sqlite"))
+        let now = Date(timeIntervalSince1970: 1_700_044_000)
+        let calendar = Calendar(identifier: .gregorian)
+        let yesterday = calendar.startOfDay(for: now).addingTimeInterval(-60)
+        let host = UUID()
+        func counter(_ id: String, input: Int, offset: Double = 0) -> RemoteUsageObservation {
+            RemoteUsageObservation(id: id, session: "thread", agent: .codex,
+                timestamp: yesterday.timeIntervalSince1970 + offset, project: "App", model: "Codex", input: input, output: 0, baseline: false)
+        }
+        var legacySeed = counter("ab", input: 10)
+        legacySeed.baseline = true
+        legacySeed.pinnedPredecessor = true
+        legacySeed.counterSegment = "1"
+        var firstSeed = legacySeed
+        firstSeed.id = "ab1"
+        firstSeed.legacyCounterIdentity = legacySeed.id
+        var secondSeed = firstSeed
+        secondSeed.id = "ab2"
+        secondSeed.counterSegment = "2"
+        var root = counter("ac", input: 10)
+        root.counterIdentity = root.id
+        var first = counter("ad1", input: 15, offset: 1)
+        first.counterSegment = "1"
+        first.counterIdentity = "ad"
+        first.legacyCounterIdentity = "ad"
+        var second = counter("ae2", input: 17, offset: 1)
+        second.counterSegment = "2"
+        second.counterIdentity = "ae"
+        second.legacyCounterIdentity = "ae"
+        let old = counter("ae", input: 17, offset: 1)
+        _ = try await db.applyRemote([root, legacySeed, old], host: host, now: now, calendar: calendar)
+        let snapshot = RemoteSnapshot(observedAt: now, sessions: [],
+            usage: [root, firstSeed, secondSeed, first, second], usageSource: host)
+        let decoded = try #require(try RemoteFrameCodec.decode(RemoteFrameCodec.encode(snapshot)).usage)
+        #expect(try await db.applyRemote(decoded, host: host, now: now, calendar: calendar))
+        #expect(try await db.summary(days: 7, now: now, calendar: calendar).totalTokens == 22)
+        #expect(try await !db.applyRemote([legacySeed, old] + decoded, host: host, now: now, calendar: calendar))
+    }
+
     @Test func pinnedBaselineSortsBeforeASameTimeCounterReset() {
         let now = Date(timeIntervalSince1970: 1_700_044_000)
         var baseline = UsageLedgerRecord(id: "z", session: "thread", agent: .codex,
