@@ -52,7 +52,8 @@ struct RemoteUsageTests {
         #expect(ids.allSatisfy { $0 == first })
     }
 
-    @Test func paginatedCounterCanRecoverItsPinnedPredecessor() throws {
+    @Test(arguments: ["2023-11-14T22:13:20.001Z", "2023-11-14T22:13:19.001Z"])
+    func paginatedCounterCanRecoverItsPinnedPredecessor(childTimestamp: String) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -62,8 +63,8 @@ struct RemoteUsageTests {
             {"type":"event_msg","timestamp":"2023-11-14T22:13:20.001Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":25,"output_tokens":5}}}}
             """ + "\n"
         let next = """
-            {"type":"session_meta","payload":{"id":"page","history_base":{"thread_id":"\(parent)","end_byte_offset":\(first.utf8.count)}}}
-            {"type":"event_msg","timestamp":"2023-11-14T22:13:20.001Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30,"output_tokens":7}}}}
+            {"type":"session_meta","payload":{"id":"\(parent)","history_base":{"thread_id":"\(parent)","end_byte_offset":\(first.utf8.count)}}}
+            {"type":"event_msg","timestamp":"\(childTimestamp)","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30,"output_tokens":7}}}}
             """ + "\n"
         let inputs = [(first, root.appendingPathComponent("rollout-\(parent).jsonl")), (next, root.appendingPathComponent("page.jsonl"))]
         for (text, file) in inputs {
@@ -79,7 +80,18 @@ struct RemoteUsageTests {
         let records = scanner.scan(now: now)
         let child = try #require(records.first { $0.input == 30 })
         #expect(child.baseline == false)
-        #expect(records.contains { $0.session == child.session && $0.baseline == true && $0.pinnedPredecessor == true && $0.input == 25 })
+        let seed = try #require(records.first { $0.session == child.session && $0.pinnedPredecessor == true })
+        let original = try #require(records.first { $0.input == 25 && $0.baseline == false })
+        #expect(seed.input == 25 && seed.timestamp <= child.timestamp)
+        #expect(seed.counterSegment != nil && seed.counterSegment == child.counterSegment)
+        #expect(original.counterSegment == nil)
+        var transfer = RemoteUsageTransfer()
+        transfer.offer(.init(observations: records, now: now))
+        let nextBatch = transfer.next()
+        let batch = try #require(nextBatch)
+        let frame = try batch.frame(snapshot: .init(observedAt: now, sessions: []), source: UUID())
+        let decoded = try RemoteFrameCodec.decode(frame.data)
+        #expect(decoded.usage?.contains(seed) == true)
     }
 
     @Test func publishesRecentFilesBeforeReadingTheHistoryFiles() throws {

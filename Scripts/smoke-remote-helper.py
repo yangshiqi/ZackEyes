@@ -13,7 +13,8 @@ import time
 binary = str(Path(sys.argv[1]).resolve())
 with tempfile.TemporaryDirectory(prefix='zackeyes-remote-smoke-') as directory:
     codex = Path(directory) / 'codex'
-    codex.write_text(
+    staged_codex = codex.with_suffix('.ready')
+    staged_codex.write_text(
         f'#!{sys.executable}\n'
         'import json, os, sys, time\n'
         'if pidfile := os.environ.get("ZACKEYES_SMOKE_PIDFILE"):\n'
@@ -33,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix='zackeyes-remote-smoke-') as directory:
         'quota = {"limitId": "codex", "primary": window}\n'
         'print(json.dumps({"id": request["id"], "result": {"rateLimits": quota}}), flush=True)\n'
     )
-    codex.chmod(0o700)
+    staged_codex.chmod(0o700)
     home = Path(directory) / 'home'
     profile = home / '.claude'
     projects = profile / 'projects'
@@ -63,7 +64,8 @@ with tempfile.TemporaryDirectory(prefix='zackeyes-remote-smoke-') as directory:
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ)
             quota_seen = usage_seen = False
-            for _ in range(4):
+            deadline = time.monotonic() + 80
+            while time.monotonic() < deadline:
                 assert selector.select(timeout=15), 'Missing snapshot'
                 frame = process.stdout.readline(1_048_577)
                 if not frame:
@@ -73,6 +75,9 @@ with tempfile.TemporaryDirectory(prefix='zackeyes-remote-smoke-') as directory:
                 assert len(frame) <= 1_048_576 and frame.endswith(b'\n'), 'Invalid snapshot framing'
                 snapshot = json.loads(frame)
                 assert snapshot['version'] == 1 and isinstance(snapshot['sessions'], list)
+                if staged_codex.exists():
+                    assert 'codex_quota' not in snapshot, 'Unexpected quota before installing the fixture'
+                    staged_codex.rename(codex)
                 if 'codex_quota' in snapshot:
                     quota = snapshot['codex_quota']
                     assert quota['seven_day']['used_percent'] == 23 and 'five_hour' not in quota
@@ -128,4 +133,4 @@ with tempfile.TemporaryDirectory(prefix='zackeyes-remote-smoke-') as directory:
             if process.poll() is None:
                 process.kill()
                 process.wait()
-print('PASS native helper --help, protocol-v1 sessions, account quota, token usage and clean process-group shutdown')
+print('PASS native helper --help, protocol-v1 sessions, Codex discovery after startup, token usage and clean process-group shutdown')

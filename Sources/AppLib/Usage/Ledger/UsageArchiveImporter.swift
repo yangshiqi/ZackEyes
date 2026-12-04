@@ -10,7 +10,7 @@ actor UsageArchiveImporter {
         var parsedBytes = 0
         var rejected = 0
     }
-    static let counterVersion = 2
+    static let counterVersion = 3
     private struct Cursor: Codable {
         var counterVersion: Int? = nil
         var historyIncomplete: Bool? = nil

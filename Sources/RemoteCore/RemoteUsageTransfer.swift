@@ -13,23 +13,13 @@ package struct RemoteUsageTransfer {
         let history: [Item]?
 
         package init(observations: [RemoteUsageObservation], now: Date, includeHistory: Bool = true) {
-            let pinned = Dictionary(grouping: observations.filter { $0.pinnedPredecessor == true }, by: \.session)
-            func phase(_ record: RemoteUsageObservation) -> Int {
-                if record.pinnedPredecessor == true { return 1 }
-                if record.baseline != true, pinned[record.session]?.contains(where: {
-                    $0.timestamp == record.timestamp && $0.input == record.input && $0.output == record.output
-                        && $0.cacheRead == record.cacheRead && $0.cacheWrite == record.cacheWrite
-                }) == true { return 0 }
-                return 2
-            }
             let chronological = observations.sorted { left, right in
                 if left.timestamp != right.timestamp { return left.timestamp < right.timestamp }
                 if left.agent != right.agent { return left.agent.rawValue < right.agent.rawValue }
-                if left.session != right.session { return left.session < right.session }
+                if left.counterSession != right.counterSession { return left.counterSession < right.counterSession }
                 if left.agent == .codex {
-                    if pinned[left.session] != nil {
-                        let lhs = phase(left), rhs = phase(right)
-                        if lhs != rhs { return lhs < rhs }
+                    if (left.pinnedPredecessor == true) != (right.pinnedPredecessor == true) {
+                        return left.pinnedPredecessor == true
                     }
                     if left.input + left.output != right.input + right.output {
                         return left.input + left.output < right.input + right.output
@@ -43,7 +33,7 @@ package struct RemoteUsageTransfer {
             let items = chronological.map { record in
                 let previous: RemoteUsageObservation?
                 if record.agent == .codex {
-                    previous = predecessors.updateValue(record, forKey: record.session)
+                    previous = predecessors.updateValue(record, forKey: record.counterSession)
                 } else {
                     previous = nil
                 }

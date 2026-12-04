@@ -14,10 +14,12 @@ public struct RemoteUsageObservation: Codable, Equatable, Sendable {
     public var cacheWrite: Int
     public var baseline: Bool?
     public var pinnedPredecessor: Bool?
+    public var counterSegment: String?
 
     public init(id: String, session: String, agent: RemoteAgent, timestamp: Double,
                 project: String, model: String, input: Int, output: Int, cacheRead: Int = 0,
-                cacheWrite: Int = 0, baseline: Bool? = nil, pinnedPredecessor: Bool? = nil) {
+                cacheWrite: Int = 0, baseline: Bool? = nil, pinnedPredecessor: Bool? = nil,
+                counterSegment: String? = nil) {
         self.id = id
         self.session = session
         self.agent = agent
@@ -30,9 +32,11 @@ public struct RemoteUsageObservation: Codable, Equatable, Sendable {
         self.cacheWrite = cacheWrite
         self.baseline = baseline
         self.pinnedPredecessor = pinnedPredecessor
+        self.counterSegment = counterSegment
     }
 
     public var date: Date { Date(timeIntervalSince1970: timestamp) }
+    package var counterSession: String { counterSegment.map { "\(session):\($0)" } ?? session }
     public static let batchLimit = 512
     public static let historyDays = 90
     package static let livePriorityInterval: TimeInterval = 2 * 86_400
@@ -47,5 +51,9 @@ public struct RemoteUsageObservation: Codable, Equatable, Sendable {
             && [input, output, cacheRead, cacheWrite].allSatisfy { (0...limit).contains($0) }
             && (baseline != true || agent == .codex)
             && (pinnedPredecessor != true || baseline == true)
+            && (counterSegment.map {
+                agent == .codex && (1...64).contains($0.utf8.count)
+                    && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+            } ?? true)
     }
 }

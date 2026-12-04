@@ -37,6 +37,8 @@ enum UsageLedgerParser {
         var rowIndex = 0
         var truncatedTools = false
         var inheritedBaseline: UsageLedgerRecord? = nil
+        var counterSegment: String? = nil
+        var inheritedCounterKey: String? = nil
         var needsInheritedBaseline: Bool? = nil
         struct PendingCounter: Codable, Sendable {
             var date: Date
@@ -62,6 +64,9 @@ enum UsageLedgerParser {
                 let u = inherited.usage
                 state.previousTotals = ["input_tokens": u.input, "cached_input_tokens": u.cached,
                     "output_tokens": u.output, "cache_write_input_tokens": u.writes]
+                if let reference = CodexUsageHistory.reference(meta) {
+                    state.counterSegment = UsageLedgerRecord.identity("\(reference.fileID):\(reference.offset)")
+                }
             }
             if let inherited, inherited.date != .distantPast {
                 let u = inherited.usage
@@ -70,7 +75,9 @@ enum UsageLedgerParser {
                     input: u.input, output: u.output, cacheRead: u.cached, cacheWrite: u.writes)
                 record.baseline = true
                 record.pinnedPredecessor = true
+                record.counterSegment = state.counterSegment
                 state.inheritedBaseline = record
+                state.inheritedCounterKey = "\(session):counter:\(inherited.date.timeIntervalSince1970):\(u.input):\(u.output):\(u.cached):\(u.writes)"
             }
         }
         return state
@@ -85,10 +92,6 @@ enum UsageLedgerParser {
         let project = state.project
         var model = state.model
         var out: [String: UsageLedgerRecord] = [:]
-        if let inherited = state.inheritedBaseline {
-            out[inherited.id] = inherited
-            state.inheritedBaseline = nil
-        }
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let plainISO = ISO8601DateFormatter()
@@ -115,7 +118,10 @@ enum UsageLedgerParser {
                 id: id, session: session, agent: agent, project: project, model: model,
                 date: at, kind: kind, input: input, output: output, cacheRead: read,
                 cacheWrite: write, tool: tool, end: end)
-            if kind == .counter { record.baseline = false }
+            if kind == .counter {
+                record.baseline = false
+                record.counterSegment = state.counterSegment
+            }
             if out[id].map({ record.supersedes($0) }) ?? true { out[id] = record }
         }
         func interval(_ start: Date, _ finish: Date, wait: Bool = false) {
@@ -285,6 +291,11 @@ enum UsageLedgerParser {
                         onIssue?()
                         continue
                     }
+                    if var inherited = state.inheritedBaseline {
+                        inherited.date = min(inherited.date, gap?.date ?? at, at)
+                        out[inherited.id] = inherited
+                        state.inheritedBaseline = nil
+                    }
                     if let gap {
                         let identity = keys.map { String(gap.values[$0, default: 0]) }.joined(separator: ":")
                         let key = "\(session):gap-baseline:\(gap.date.timeIntervalSince1970):\(identity)"
@@ -297,14 +308,18 @@ enum UsageLedgerParser {
                     // Persist cumulative evidence, not predecessor-dependent deltas:
                     // partial/copy prefixes merge before the summary differences it.
                     let identity = keys.map { String(current[$0, default: 0]) }.joined(separator: ":")
+                    var counterKey = "\(session):counter:\(at.timeIntervalSince1970):\(identity)"
+                    if counterKey == state.inheritedCounterKey, let segment = state.counterSegment {
+                        counterKey += ":\(segment)"
+                    }
                     emit(
-                        .counter, key: "\(session):counter:\(at.timeIntervalSince1970):\(identity)", at: at,
+                        .counter, key: counterKey, at: at,
                         input: current["input_tokens", default: 0], output: current["output_tokens", default: 0],
                         read: current["cached_input_tokens", default: 0],
                         write: current["cache_write_input_tokens", default: 0])
                     if initialBaseline {
                         // Establish a non-billable baseline when ancestors are unavailable.
-                        let key = UsageLedgerRecord.identity("\(agent.rawValue):\(session):counter:\(at.timeIntervalSince1970):\(identity)")
+                        let key = UsageLedgerRecord.identity("\(agent.rawValue):\(counterKey)")
                         out[key]?.baseline = true
                         state.needsInheritedBaseline = false
                         onIssue?()

@@ -122,11 +122,11 @@ public struct RemoteUsageScanner {
             $0.timestamp == $1.timestamp ? $0.id < $1.id : $0.timestamp > $1.timestamp
         }
         guard ordered.count > Self.maximumRecords else { return ordered }
-        let omitted = Set(ordered.dropFirst(Self.maximumRecords).filter { $0.agent == .codex }.map(\.session))
+        let omitted = Set(ordered.dropFirst(Self.maximumRecords).filter { $0.agent == .codex }.map(\.counterSession))
         var retained = Array(ordered.prefix(Self.maximumRecords))
         var requiresBaseline = omitted
         for index in retained.indices.reversed() where retained[index].agent == .codex {
-            if requiresBaseline.remove(retained[index].session) != nil { retained[index].baseline = true }
+            if requiresBaseline.remove(retained[index].counterSession) != nil { retained[index].baseline = true }
         }
         return retained
     }
@@ -253,6 +253,8 @@ public struct RemoteUsageScanner {
         var inherited = false
         var hasSessionMetadata = false
         var predecessor: CodexUsageHistory.Baseline?
+        let inheritedCounter: CodexUsageHistory.Baseline?
+        var counterSegment: String?
         var previous: [Int] = []
         let fractional = ISO8601DateFormatter()
         let plain = ISO8601DateFormatter()
@@ -262,6 +264,7 @@ public struct RemoteUsageScanner {
             self.file = file
             self.filename = filename
             self.predecessor = predecessor
+            self.inheritedCounter = predecessor
             if let totals = predecessor?.usage {
                 previous = [totals.input, totals.output, totals.cached, totals.writes]
             }
@@ -271,13 +274,13 @@ public struct RemoteUsageScanner {
         mutating func takePredecessor(before record: RemoteUsageObservation) -> RemoteUsageObservation? {
             guard let predecessor else { return nil }
             self.predecessor = nil
-            guard predecessor.date <= record.date, predecessor.date != .distantPast else { return nil }
+            guard predecessor.date != .distantPast else { return nil }
             let totals = predecessor.usage
             let stamp = predecessor.date.timeIntervalSince1970
             return RemoteUsageObservation(id: RemoteUsageScanner.identity("baseline:\(record.session):\(stamp)"),
-                session: record.session, agent: .codex, timestamp: stamp, project: record.project,
+                session: record.session, agent: .codex, timestamp: min(stamp, record.timestamp), project: record.project,
                 model: record.model, input: totals.input, output: totals.output, cacheRead: totals.cached,
-                cacheWrite: totals.writes, baseline: true, pinnedPredecessor: true)
+                cacheWrite: totals.writes, baseline: true, pinnedPredecessor: true, counterSegment: counterSegment)
         }
 
         mutating func consume(_ line: Data) -> RemoteUsageObservation? {
@@ -295,6 +298,9 @@ public struct RemoteUsageScanner {
                 hasSessionMetadata = true
                 session = payload?["id"] as? String
                 inherited = payload?["history_base"].map { !($0 is NSNull) } ?? false
+                if inheritedCounter != nil, let reference = CodexUsageHistory.reference(payload) {
+                    counterSegment = RemoteUsageScanner.identity("\(reference.fileID):\(reference.offset)")
+                }
                 if let value = payload?["model"] as? String { model = Self.label(value) }
             }
             if type == "turn_context" || event == "session_configured" || event == "thread_settings_applied",
@@ -327,6 +333,13 @@ public struct RemoteUsageScanner {
                 counts = values
                 let rawSession = session ?? String(filename.suffix(36))
                 id = "\(rawSession):\(timestamp):\(counts)"
+                if let inheritedCounter, let counterSegment, time == inheritedCounter.date {
+                    let totals = inheritedCounter.usage
+                    if counts == [totals.input, totals.output, totals.cached, totals.writes] {
+                        // The child can revisit the parent's counts after a reset at this timestamp.
+                        id += ":\(counterSegment)"
+                    }
+                }
                 baseline = previous.isEmpty && (inherited || counts.contains { $0 > 1_000_000_000 })
                 previous = counts
             }
@@ -334,7 +347,7 @@ public struct RemoteUsageScanner {
             return RemoteUsageObservation(id: RemoteUsageScanner.identity(id),
                 session: RemoteUsageScanner.identity(session ?? fallback), agent: agent, timestamp: timestamp,
                 project: project, model: model, input: counts[0], output: counts[1],
-                cacheRead: counts[2], cacheWrite: counts[3], baseline: baseline)
+                cacheRead: counts[2], cacheWrite: counts[3], baseline: baseline, counterSegment: counterSegment)
         }
 
         static func label(_ value: String) -> String {

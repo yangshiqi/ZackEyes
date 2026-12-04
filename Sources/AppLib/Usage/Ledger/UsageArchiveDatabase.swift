@@ -197,7 +197,7 @@ actor UsageArchiveDatabase {
                     if changed.kind == .counter {
                         let successor = try query(
                             "SELECT date FROM observations WHERE session=? AND kind='counter' AND date>? ORDER BY date LIMIT 1",
-                            [.text(changed.session), .number(changed.date.timeIntervalSince1970)])
+                            [.text(changed.counterSession), .number(changed.date.timeIntervalSince1970)])
                         if let bytes = successor.first?.first, let text = String(data: bytes, encoding: .utf8),
                             let stamp = Double(text)
                         {
@@ -211,7 +211,7 @@ actor UsageArchiveDatabase {
                 try execute(
                     "INSERT OR REPLACE INTO observations VALUES(?,?,?,?,?,?)",
                     [
-                        .text(record.id), .text(record.session), .text(record.kind.rawValue),
+                        .text(record.id), .text(record.counterSession), .text(record.kind.rawValue),
                         .number(record.date.timeIntervalSince1970),
                         record.end.map { .number($0.timeIntervalSince1970) } ?? .null,
                         .blob(try JSONEncoder().encode(record)),

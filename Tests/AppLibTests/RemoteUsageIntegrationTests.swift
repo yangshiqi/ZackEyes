@@ -85,6 +85,24 @@ import Testing
         #expect(try await !db.applyRemote([observed], host: host, now: now, calendar: calendar))
     }
 
+    @Test func firstSyncUsesCountersBeforeTheArchiveCutoff() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let db = UsageArchiveDatabase(url: directory.appendingPathComponent("archive.sqlite"))
+        let now = Date(timeIntervalSince1970: 1_700_044_000)
+        let calendar = Calendar(identifier: .gregorian)
+        let firstDay = try #require(calendar.date(byAdding: .day, value: -90, to: calendar.startOfDay(for: now)))
+        let old = RemoteUsageObservation(id: "old", session: "thread", agent: .codex,
+            timestamp: firstDay.timeIntervalSince1970 - 3600, project: "App", model: "Codex", input: 20, output: 0)
+        var current = old
+        current.id = "current"
+        current.timestamp = firstDay.timeIntervalSince1970 + 3600
+        current.input = 27
+        try await db.applyRemote([old, current], host: UUID(), now: now, calendar: calendar)
+        #expect(try await db.summary(days: 90, now: now, calendar: calendar).totalTokens == 7)
+        #expect(try await db.summary(days: 1, now: firstDay, calendar: calendar).totalTokens == 0)
+    }
+
     @Test func pinnedBaselineSortsBeforeASameTimeCounterReset() {
         let now = Date(timeIntervalSince1970: 1_700_044_000)
         var baseline = UsageLedgerRecord(id: "z", session: "thread", agent: .codex,
@@ -102,11 +120,15 @@ import Testing
         next.input = 3
         next.output = 4
         #expect(UsageLedgerSummary.normalizedTokens([next, reset, baseline]).map(\.tokens) == [3, 4])
-        var parent = baseline
-        parent.id = "parent"
-        parent.baseline = false
-        parent.pinnedPredecessor = nil
-        #expect(UsageLedgerSummary.normalizedTokens([next, reset, baseline, parent]).map(\.tokens) == [1080, 3, 4])
+        var recovered = reset
+        recovered.id = "recovered"
+        recovered.input = baseline.input
+        recovered.output = baseline.output
+        next.input = recovered.input + 1
+        next.output = recovered.output
+        #expect(UsageLedgerSummary.normalizedTokens([next, reset, baseline, recovered]).map(\.tokens) == [3, 1077, 1])
+        next.input = 3
+        next.output = 4
         baseline.input = 0
         baseline.output = 0
         #expect(UsageLedgerSummary.normalizedTokens([next, reset, baseline]).map(\.tokens) == [3, 4])
