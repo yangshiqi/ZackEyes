@@ -15,6 +15,8 @@ public struct RemoteUsageObservation: Codable, Equatable, Sendable {
     public var baseline: Bool?
     public var pinnedPredecessor: Bool?
     public var counterSegment: String?
+    public var counterIdentity: String? = nil
+    public var legacyCounterIdentity: String? = nil
 
     public init(id: String, session: String, agent: RemoteAgent, timestamp: Double,
                 project: String, model: String, input: Int, output: Int, cacheRead: Int = 0,
@@ -55,5 +57,10 @@ public struct RemoteUsageObservation: Codable, Equatable, Sendable {
                 agent == .codex && (1...64).contains($0.utf8.count)
                     && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
             } ?? true)
+            && [counterIdentity, legacyCounterIdentity].compactMap { $0 }.allSatisfy {
+                agent == .codex && (1...64).contains($0.utf8.count)
+                    && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+            }
+            && (legacyCounterIdentity.map { counterSegment != nil && $0 != id } ?? true)
     }
 }

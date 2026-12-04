@@ -10,9 +10,10 @@ actor UsageArchiveImporter {
         var parsedBytes = 0
         var rejected = 0
     }
-    static let counterVersion = 3
+    static let counterVersion = 5
     private struct Cursor: Codable {
         var counterVersion: Int? = nil
+        var counterProvenance: Bool? = nil
         var historyIncomplete: Bool? = nil
         var device: Int32
         var inode: UInt64
@@ -92,13 +93,42 @@ actor UsageArchiveImporter {
 
     func beginRun() { historyFiles = nil; indexedRoot = nil }
 
-    private func resolveHistory(_ reference: CodexUsageHistory.Reference, near file: URL) -> CodexUsageHistory.Baseline? {
+    private func codexHistoryFiles(near file: URL) -> [String: URL] {
         let root = codexRoot ?? file.deletingLastPathComponent()
         if historyFiles == nil || indexedRoot != root {
             historyFiles = CodexUsageHistory.fileIndex(root: root)
             indexedRoot = root
         }
-        return CodexUsageHistory.resolve(reference, files: historyFiles ?? [:])
+        return historyFiles ?? [:]
+    }
+
+    private func confirmArchivedParents(
+        of reference: CodexUsageHistory.Reference, near file: URL, cutoff: Date?
+    ) async throws -> (bytesRead: Int, parsedBytes: Int) {
+        let files = codexHistoryFiles(near: file)
+        var next = Optional(reference)
+        var seen = Set([file.standardizedFileURL])
+        var parents: [URL] = []
+        while let reference = next, seen.count <= 32, let parent = files[reference.fileID],
+            seen.insert(parent.standardizedFileURL).inserted {
+            try Task.checkCancellation()
+            let source = UsageLedgerRecord.identity(parent.standardizedFileURL.path)
+            if let checkpoint = try await database.checkpoint(source: source) {
+                let saved = try JSONDecoder().decode(Cursor.self, from: checkpoint)
+                if saved.counterProvenance != true || !saved.finished { parents.append(parent) }
+            }
+            next = CodexUsageHistory.reference(CodexUsageHistory.metadata(inFile: parent))
+        }
+        var bytesRead = 0
+        var parsedBytes = 0
+        // Confirm the oldest tracked source first. A child can then retire
+        // ambiguous rows while keeping independently observed parent counters.
+        for parent in parents.reversed() {
+            let confirmed = try await importFile(parent, agent: .codex, cutoff: cutoff, confirmCounterProvenance: true)
+            bytesRead += confirmed.bytesRead
+            parsedBytes += confirmed.parsedBytes
+        }
+        return (bytesRead, parsedBytes)
     }
     init(database: UsageArchiveDatabase, throttle: Bool = true, codexRoot: URL? = nil) {
         self.database = database
@@ -108,7 +138,8 @@ actor UsageArchiveImporter {
 
     func importFile(
         _ url: URL, agent: AgentKind, cutoff: Date?, legacy: Bool = false,
-        upgradeOnly: Bool = false, onProgress: @Sendable (Int) async -> Void = { _ in }
+        upgradeOnly: Bool = false, confirmCounterProvenance: Bool = false,
+        onProgress: @Sendable (Int) async -> Void = { _ in }
     ) async throws -> Result {
         let source = UsageLedgerRecord.identity((legacy ? "legacy:" : "") + url.standardizedFileURL.path)
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
@@ -127,6 +158,7 @@ actor UsageArchiveImporter {
         }
         if upgradeOnly, cursor == nil || (cursor?.counterVersion == Self.counterVersion && cursor?.historyIncomplete != true) { return result }
         let previousFullCoverage = cursor?.fullCoverage ?? false
+        if confirmCounterProvenance, cursor?.counterProvenance != true { cursor = nil }
         if agent == .codex, !legacy, let saved = cursor, saved.counterVersion != Self.counterVersion {
             let meta = CodexUsageHistory.metadata(inFile: url)
             if saved.rejected > 0 || CodexUsageHistory.hasInheritedHistory(meta) {
@@ -139,7 +171,7 @@ actor UsageArchiveImporter {
         var recoveredBaseline: CodexUsageHistory.Baseline?
         if agent == .codex, !legacy, cursor?.historyIncomplete == true,
            let reference = CodexUsageHistory.reference(CodexUsageHistory.metadata(inFile: url)),
-           let resolved = resolveHistory(reference, near: url) {
+           let resolved = CodexUsageHistory.resolve(reference, files: codexHistoryFiles(near: url)) {
             recoveredBaseline = resolved
             cursor = nil
         }
@@ -186,14 +218,20 @@ actor UsageArchiveImporter {
                     if seedReader.position >= 2_097_152 { break }
                 }
                 result.bytesRead += Int(seedReader.position)
-                var inherited = recoveredBaseline
-                if agent == .codex,
-                   let meta = objects.first(where: { $0["type"] as? String == "session_meta" })?["payload"] as? [String: Any],
-                   let reference = CodexUsageHistory.reference(meta) {
-                    if inherited == nil { inherited = resolveHistory(reference, near: url) }
-                }
                 let meta = objects.first(where: { $0["type"] as? String == "session_meta" })?["payload"] as? [String: Any]
+                var inherited = recoveredBaseline
+                if agent == .codex, let reference = CodexUsageHistory.reference(meta) {
+                    if inherited == nil {
+                        inherited = CodexUsageHistory.resolve(reference, files: codexHistoryFiles(near: url))
+                    }
+                    if inherited != nil, !confirmCounterProvenance {
+                        let parents = try await confirmArchivedParents(of: reference, near: url, cutoff: cutoff)
+                        result.bytesRead += parents.bytesRead
+                        result.parsedBytes += parents.parsedBytes
+                    }
+                }
                 cursor!.historyIncomplete = agent == .codex && CodexUsageHistory.hasInheritedHistory(meta) && inherited == nil
+                if agent == .codex { cursor!.counterProvenance = true }
                 cursor!.state = UsageLedgerParser.seed(objects: objects, agent: agent, sourceID: source, inherited: inherited)
             }
         }

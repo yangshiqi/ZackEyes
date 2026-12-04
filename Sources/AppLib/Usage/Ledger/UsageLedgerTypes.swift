@@ -21,6 +21,8 @@ struct UsageLedgerRecord: Codable, Equatable, Sendable {
     var baseline: Bool? = nil
     var pinnedPredecessor: Bool? = nil
     var counterSegment: String? = nil
+    var counterIdentity: String? = nil
+    var legacyCounterIdentity: String? = nil
     var end: Date? = nil
 
     var tokens: Int { input + output + cacheWrite }
@@ -37,6 +39,11 @@ struct UsageLedgerRecord: Codable, Equatable, Sendable {
                 kind == .counter && agent == .codex && (1...64).contains($0.utf8.count)
                     && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
             } ?? true)
+            && [counterIdentity, legacyCounterIdentity].compactMap { $0 }.allSatisfy {
+                kind == .counter && agent == .codex && (1...64).contains($0.utf8.count)
+                    && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+            }
+            && (legacyCounterIdentity.map { counterSegment != nil && $0 != id } ?? true)
             && date.timeIntervalSince1970.isFinite
             && (end.map { $0.timeIntervalSince1970.isFinite && $0 >= date } ?? true)
             && ((kind == .work || kind == .wait) == (end != nil))
@@ -63,6 +70,8 @@ struct UsageLedgerRecord: Codable, Equatable, Sendable {
         }
         if counterSegment != old.counterSegment { return counterSegment != nil && old.counterSegment == nil }
         if pinnedPredecessor != old.pinnedPredecessor { return pinnedPredecessor == true }
+        if counterIdentity != old.counterIdentity { return old.counterIdentity == nil }
+        if legacyCounterIdentity != old.legacyCounterIdentity { return old.legacyCounterIdentity == nil }
         if end != old.end { return (end ?? date) > (old.end ?? old.date) }
         return [project, model, tool ?? ""].joined(separator: "|")
             > [old.project, old.model, old.tool ?? ""].joined(separator: "|")

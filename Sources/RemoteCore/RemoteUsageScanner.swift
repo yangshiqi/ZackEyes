@@ -277,10 +277,13 @@ public struct RemoteUsageScanner {
             guard predecessor.date != .distantPast else { return nil }
             let totals = predecessor.usage
             let stamp = predecessor.date.timeIntervalSince1970
-            return RemoteUsageObservation(id: RemoteUsageScanner.identity("baseline:\(record.session):\(stamp)"),
+            let oldKey = "baseline:\(record.session):\(stamp)"
+            var seed = RemoteUsageObservation(id: RemoteUsageScanner.identity("baseline:\(record.counterSession):\(stamp)"),
                 session: record.session, agent: .codex, timestamp: min(stamp, record.timestamp), project: record.project,
                 model: record.model, input: totals.input, output: totals.output, cacheRead: totals.cached,
                 cacheWrite: totals.writes, baseline: true, pinnedPredecessor: true, counterSegment: counterSegment)
+            if counterSegment != nil { seed.legacyCounterIdentity = RemoteUsageScanner.identity(oldKey) }
+            return seed
         }
 
         mutating func consume(_ line: Data) -> RemoteUsageObservation? {
@@ -333,21 +336,25 @@ public struct RemoteUsageScanner {
                 counts = values
                 let rawSession = session ?? String(filename.suffix(36))
                 id = "\(rawSession):\(timestamp):\(counts)"
-                if let inheritedCounter, let counterSegment, time == inheritedCounter.date {
-                    let totals = inheritedCounter.usage
-                    if counts == [totals.input, totals.output, totals.cached, totals.writes] {
-                        // The child can revisit the parent's counts after a reset at this timestamp.
-                        id += ":\(counterSegment)"
-                    }
-                }
                 baseline = previous.isEmpty && (inherited || counts.contains { $0 > 1_000_000_000 })
                 previous = counts
             }
             let fallback = agent == .codex ? String(filename.suffix(36)) : file
-            return RemoteUsageObservation(id: RemoteUsageScanner.identity(id),
+            let unscoped = RemoteUsageScanner.identity(id)
+            let scoped = counterSegment.map { RemoteUsageScanner.identity("\(id):\($0)") }
+            var record = RemoteUsageObservation(id: scoped ?? unscoped,
                 session: RemoteUsageScanner.identity(session ?? fallback), agent: agent, timestamp: timestamp,
                 project: project, model: model, input: counts[0], output: counts[1],
                 cacheRead: counts[2], cacheWrite: counts[3], baseline: baseline, counterSegment: counterSegment)
+            if agent == .codex, !inherited || scoped != nil {
+                // A child can reach the inherited count again after a same-time reset.
+                let repeatedSeed = inheritedCounter.map {
+                    time == $0.date && counts == [$0.usage.input, $0.usage.output, $0.usage.cached, $0.usage.writes]
+                } ?? false
+                record.counterIdentity = repeatedSeed ? record.id : unscoped
+                if scoped != nil { record.legacyCounterIdentity = unscoped }
+            }
+            return record
         }
 
         static func label(_ value: String) -> String {
