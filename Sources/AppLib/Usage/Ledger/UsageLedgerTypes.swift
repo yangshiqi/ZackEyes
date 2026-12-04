@@ -19,9 +19,12 @@ struct UsageLedgerRecord: Codable, Equatable, Sendable {
     var cacheWrite = 0
     var tool: String? = nil
     var baseline: Bool? = nil
+    var pinnedPredecessor: Bool? = nil
+    var counterSegment: String? = nil
     var end: Date? = nil
 
     var tokens: Int { input + output + cacheWrite }
+    var counterSession: String { counterSegment.map { "\(session):\($0)" } ?? session }
     var isValid: Bool {
         version == 1 && !id.isEmpty && id.utf8.count <= 128 && !session.isEmpty && session.utf8.count <= 128
             && [project, model, tool ?? ""].allSatisfy {
@@ -29,6 +32,11 @@ struct UsageLedgerRecord: Codable, Equatable, Sendable {
             }
             && [input, output, cacheRead, cacheWrite].allSatisfy { (0...(kind == .counter ? CodexUsageTotals.maximumCumulativeTokens : 1_000_000_000)).contains($0) }
             && (baseline != true || kind == .counter)
+            && (pinnedPredecessor != true || baseline == true)
+            && (counterSegment.map {
+                kind == .counter && agent == .codex && (1...64).contains($0.utf8.count)
+                    && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+            } ?? true)
             && date.timeIntervalSince1970.isFinite
             && (end.map { $0.timeIntervalSince1970.isFinite && $0 >= date } ?? true)
             && ((kind == .work || kind == .wait) == (end != nil))
@@ -37,6 +45,11 @@ struct UsageLedgerRecord: Codable, Equatable, Sendable {
     /// Repeated scans/copies are observations, not a new authoritative revision.
     /// Source timestamps win; tied streaming snapshots retain the complete count.
     func supersedes(_ old: Self) -> Bool {
+        if baseline == true, old.baseline == true, pinnedPredecessor == true || old.pinnedPredecessor == true {
+            if counterSegment != old.counterSegment { return old.counterSegment == nil }
+            // A segment's seed can move earlier to match the first child counter.
+            if counterSegment != nil, date != old.date { return date < old.date }
+        }
         if date != old.date { return date > old.date }
         let amount = input + output + cacheRead + cacheWrite
         let oldAmount = old.input + old.output + old.cacheRead + old.cacheWrite
@@ -48,6 +61,8 @@ struct UsageLedgerRecord: Codable, Equatable, Sendable {
             if old.baseline == false { return false }
             return baseline == true
         }
+        if counterSegment != old.counterSegment { return counterSegment != nil && old.counterSegment == nil }
+        if pinnedPredecessor != old.pinnedPredecessor { return pinnedPredecessor == true }
         if end != old.end { return (end ?? date) > (old.end ?? old.date) }
         return [project, model, tool ?? ""].joined(separator: "|")
             > [old.project, old.model, old.tool ?? ""].joined(separator: "|")

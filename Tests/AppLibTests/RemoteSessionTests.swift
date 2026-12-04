@@ -5,6 +5,38 @@ import Testing
 @testable import AppLib
 
 @MainActor struct RemoteSessionTests {
+    @Test func quotaSelectionKeepsHostsSeparateAndExpiresEachWindow() throws {
+        let now = Date()
+        let first = RemoteHost(name: "Ubuntu", destination: "ubuntu")
+        let second = RemoteHost(name: "Other", destination: "other")
+        let model = NotchViewModel(sessionStore: SessionStore())
+        var local = UsageTracker.Snapshot.empty
+        local.codexFiveHourUsedPct = 80
+        let claude = RemoteAccountQuota(observedAt: now.addingTimeInterval(-60),
+            fiveHour: RemoteQuotaWindow(usedPercent: 20, resetsAt: now.addingTimeInterval(-1)),
+            sevenDay: RemoteQuotaWindow(usedPercent: 30, resetsAt: now.addingTimeInterval(600)))
+        let codex = RemoteAccountQuota(observedAt: now.addingTimeInterval(-30),
+            sevenDay: RemoteQuotaWindow(usedPercent: 40, resetsAt: now.addingTimeInterval(600)))
+        model.remoteHosts = [
+            RemoteHostStatus(host: first, phase: .connected, claudeQuota: claude, codexQuota: codex),
+        ]
+        #expect(model.quotaSource(for: local, now: now) == .host(first.id))
+        let remote = model.displayedQuota(local, now: now)
+        #expect(remote.fiveHourUsedPct == nil)
+        #expect(remote.sevenDayUsedPct == 30)
+        #expect(remote.codexSevenDayUsedPct == 40)
+        #expect(remote.codexFiveHourUsedPct == nil)
+        #expect(remote.lastUpdated == claude.observedAt)
+        #expect(remote.codexLastUpdated == codex.observedAt)
+        model.remoteHosts.append(RemoteHostStatus(host: second, phase: .connected, codexQuota: codex))
+        #expect(model.quotaSource(for: local, now: now) == .local)
+        model.selectedQuotaSource = .host(first.id)
+        model.remoteHosts[0] = RemoteHostStatus(host: first, phase: .failed)
+        #expect(!model.displayedQuota(local, now: now).hasRealData)
+        model.selectedQuotaSource = .local
+        #expect(model.displayedQuota(local, now: now).codexFiveHourUsedPct == 80)
+    }
+
     @Test func remotePolicyUsesTheSameRiskClassificationAsLocalCodex() throws {
         let frame = Data("""
         {"version":1,"observed_at":"2026-10-15T08:00:00Z","truncated":false,"sessions":[
@@ -77,17 +109,22 @@ import Testing
         try manager.saveHost(host)
         manager.start()
         try await until { channel.opened == 1 }
-        channel.send(
-            RemoteSnapshot(
-                observedAt: Date(),
-                sessions: [RemoteSessionSnapshot(id: "s", agent: .codex, state: .working, lastActivity: Date())]))
+        let now = Date()
+        let quota = RemoteAccountQuota(observedAt: now,
+            sevenDay: RemoteQuotaWindow(usedPercent: 12, resetsAt: now.addingTimeInterval(600)))
+        channel.send(RemoteSnapshot(
+            observedAt: now,
+            sessions: [RemoteSessionSnapshot(id: "s", agent: .codex, state: .working, lastActivity: now)],
+            codexQuota: quota))
         try await until { store.sessions.count == 1 }
         #expect(manager.statuses.first?.phase == .connected)
+        #expect(manager.statuses.first?.codexQuota == quota)
         var edited = host
         edited.name = "Renamed"
         try manager.saveHost(edited)
         try await until { channel.opened == 2 }
         #expect(channel.maximumActive == 1)
+        #expect(manager.statuses.first?.codexQuota == nil)
         try manager.removeHost(host.id)
         try await until { channel.active == 0 }
         #expect(store.sessions.isEmpty)

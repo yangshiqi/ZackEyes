@@ -14,6 +14,34 @@ struct RemoteCoreTests {
                     lastActivity: now)
             ])
     }
+    @Test func accountQuotaSurvivesProtocolRoundTrip() throws {
+        let input = Data("""
+            {"version":1,"observed_at":"2023-11-14T22:13:20Z","sessions":[],"truncated":false,
+             "claude_quota":{"observed_at":"2023-11-14T22:13:20Z",
+                             "five_hour":{"used_percent":27,"resets_at":"2023-11-15T00:00:00Z"}}}
+            """.utf8)
+        let snapshot = try RemoteFrameCodec.decode(input)
+        let encoded = try RemoteFrameCodec.encode(snapshot)
+        let fields = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(fields["claude_quota"] != nil)
+    }
+
+    @Test func accountQuotaRejectsInvalidPercentAndFutureObservation() throws {
+        func frame(percent: Int, observation: String) -> Data {
+            Data("""
+                {"version":1,"observed_at":"2023-11-14T22:13:20Z","sessions":[],"truncated":false,
+                 "codex_quota":{"observed_at":"\(observation)",
+                                "seven_day":{"used_percent":\(percent),"resets_at":"2023-11-16T00:00:00Z"}}}
+                """.utf8)
+        }
+        #expect(throws: RemoteProtocolError.self) {
+            try RemoteFrameCodec.decode(frame(percent: 101, observation: "2023-11-14T22:13:20Z"))
+        }
+        #expect(throws: RemoteProtocolError.self) {
+            try RemoteFrameCodec.decode(frame(percent: 1, observation: "2023-11-15T22:13:20Z"))
+        }
+    }
+
     @Test func codexObservationCarriesPolicyAndEffortMetadata() throws {
         let r = try root()
         defer { try? FileManager.default.removeItem(at: r) }

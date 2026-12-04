@@ -53,12 +53,18 @@ struct SimulatedNotchFullView: View {
     // MARK: - Usage header
 
     /// Keep two existing rows, substituting eligible Codex credits and using the oldest visible freshness.
+    private var quotaSnapshot: UsageTracker.Snapshot {
+        viewModel.displayedQuota(usageTracker.snapshot)
+    }
+
     private var usageHeader: some View {
-        let snap = usageTracker.snapshot
+        let snap = quotaSnapshot
+        let consumption = usageTracker.displayedConsumption
         let codexOnly = snap.hasCodexData && !snap.hasClaudeData
         let bothActive = snap.hasClaudeData && snap.hasCodexData
 
         return VStack(spacing: 4) {
+            QuotaSourcePicker(viewModel: viewModel, local: usageTracker.snapshot)
             if bothActive {
                 splitUsageRow(
                     label: "5h",
@@ -114,12 +120,12 @@ struct SimulatedNotchFullView: View {
                     resetsAt: useCodex ? snap.codexSevenDayResetsAt : snap.sevenDayResetsAt
                 )
             }
-            if usageTracker.showTodayConsumption, snap.hasConsumption {
+            if usageTracker.showTodayConsumption, consumption.contains(where: { $0.totalTokens > 0 }) {
                 Rectangle()
                     .fill(Color.white.opacity(0.08))
                     .frame(height: 1)
                     .padding(.top, 2)
-                TodayConsumptionRow(days: snap.dailyUsage)
+                TodayConsumptionRow(days: consumption)
             }
             // #45 — usage freshness footnote (stale numbers shouldn't read as live).
             // #166 review (Gemini): in the split header both agents show, so the one
@@ -183,10 +189,10 @@ struct SimulatedNotchFullView: View {
                            windowDuration: TimeInterval,
                            eta: CapETA? = nil,
                            limitReached: Bool = false, limitResetsAt: Date? = nil) -> some View {
-        if agent == .codex, let credits = usageTracker.snapshot.creditsInUse() {
+        if agent == .codex, let credits = quotaSnapshot.creditsInUse() {
             CodexCreditsUsageCell(credits: credits,
                 showsBalance: windowDuration == TimeWindowProgress.fiveHours, compact: true,
-                resetsAt: usageTracker.snapshot.codexCreditsPlanResetAt)
+                resetsAt: quotaSnapshot.codexCreditsPlanResetAt)
         } else {
             let cell = UsageCellState.make(usedPct: usedPct, limitReached: limitReached)
             let used = usedPct ?? 0
@@ -211,11 +217,11 @@ struct SimulatedNotchFullView: View {
                         .font(.system(size: 9, weight: .bold))
                         .foregroundColor(accent)
                     if cell.isExhausted {
-                        QuotaReadingText(text: "limit", lastUpdated: usageTracker.snapshot.quotaLastUpdated(for: agent))
+                        QuotaReadingText(text: "limit", lastUpdated: quotaSnapshot.quotaLastUpdated(for: agent))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(Color.usageLimitRed)
                     } else if hasData {
-                        QuotaReadingText(text: presentation.explicitLabel, lastUpdated: usageTracker.snapshot.quotaLastUpdated(for: agent))
+                        QuotaReadingText(text: presentation.explicitLabel, lastUpdated: quotaSnapshot.quotaLastUpdated(for: agent))
                             .font(.system(size: 10, weight: .medium))
                             .foregroundColor(color)
                     } else {
@@ -298,7 +304,7 @@ struct SimulatedNotchFullView: View {
         limitResetsAt: Date? = nil,
         @ViewBuilder trailing: () -> Trailing = { EmptyView() }
     ) -> some View {
-        if agent == .codex, let credits = usageTracker.snapshot.creditsInUse() {
+        if agent == .codex, let credits = quotaSnapshot.creditsInUse() {
             HStack(alignment: .top, spacing: 6) {
                 Text(windowDuration == TimeWindowProgress.fiveHours ? "Cr" : "")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -306,7 +312,7 @@ struct SimulatedNotchFullView: View {
                     .frame(width: 22, alignment: .leading)
                 CodexCreditsUsageCell(credits: credits,
                     showsBalance: windowDuration == TimeWindowProgress.fiveHours,
-                    resetsAt: usageTracker.snapshot.codexCreditsPlanResetAt)
+                    resetsAt: quotaSnapshot.codexCreditsPlanResetAt)
                 trailing()
             }
         } else {
@@ -340,11 +346,11 @@ struct SimulatedNotchFullView: View {
                         .clipShape(Capsule())
 
                     if cell.isExhausted {
-                        QuotaReadingText(text: "limit reached", lastUpdated: usageTracker.snapshot.quotaLastUpdated(for: agent))
+                        QuotaReadingText(text: "limit reached", lastUpdated: quotaSnapshot.quotaLastUpdated(for: agent))
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundColor(Color.usageLimitRed)
                     } else if hasData {
-                        QuotaReadingText(text: presentation.explicitLabel, lastUpdated: usageTracker.snapshot.quotaLastUpdated(for: agent))
+                        QuotaReadingText(text: presentation.explicitLabel, lastUpdated: quotaSnapshot.quotaLastUpdated(for: agent))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundColor(color)
                     } else {

@@ -1,4 +1,5 @@
 import Foundation
+import RemoteCore
 import Testing
 
 @testable import AppLib
@@ -30,6 +31,38 @@ struct UsageLedgerServiceTests {
         #expect(try await engine.pendingMode() == nil)
         #expect(!service.isLoading)
     }
+    @Test func pausedArchiveStillPublishesTodayWhenAStoredTimestampArrives() async throws {
+        let root = try UsageLedgerStorageTests().folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = UsageArchiveDatabase(url: root.appendingPathComponent("archive.sqlite"))
+        let engine = UsageArchiveEngine(database: db, claudeRoot: root, codexRoot: root,
+            legacyURL: root.appendingPathComponent("missing"), throttle: false)
+        let calendar = UsageLedgerTests.utc
+        let day = calendar.startOfDay(for: UsageLedgerTests.start)
+        let clock = ReviewClock(day.addingTimeInterval(60))
+        let service = UsageLedgerService(database: db, engine: engine, now: { clock.now }, calendar: { calendar })
+        var tokens = 0
+        service.onRemoteDailyUsage = { tokens = $0.last?.totalTokens ?? 0 }
+        let record = RemoteUsageObservation(id: "event", session: "thread", agent: .claude,
+            timestamp: day.addingTimeInterval(90).timeIntervalSince1970, project: "App", model: "Claude", input: 2, output: 3)
+        _ = try await db.applyRemote([record], host: UUID(), now: clock.now, calendar: calendar)
+        await service.pause()
+        await service.tick()
+        #expect(tokens == 0)
+        clock.advance(by: 31)
+        await service.tick()
+        #expect(tokens == 5)
+        #expect(service.isPaused)
+    }
+
+    private final class ReviewClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Date
+        init(_ value: Date) { self.value = value }
+        var now: Date { lock.withLock { value } }
+        func advance(by seconds: TimeInterval) { lock.withLock { value = value.addingTimeInterval(seconds) } }
+    }
+
     @Test func pausePersistsAcrossRestart() async throws {
         let root = try UsageLedgerStorageTests().folder()
         defer { try? FileManager.default.removeItem(at: root) }

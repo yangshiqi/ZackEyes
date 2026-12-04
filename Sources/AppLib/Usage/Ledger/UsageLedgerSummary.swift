@@ -142,12 +142,15 @@ struct UsageLedgerSummary: Codable, Sendable {
 
     /// Counter observations are merged across all files and persisted scans
     /// before differencing, so copied/truncated prefixes cannot mint tokens.
-    private static func normalizedTokens(_ records: [UsageLedgerRecord]) -> [UsageLedgerRecord] {
+    static func normalizedTokens(_ records: [UsageLedgerRecord]) -> [UsageLedgerRecord] {
         var result = records.filter { $0.kind != .counter }
-        let groups = Dictionary(grouping: records.filter { $0.kind == .counter }, by: { $0.session })
+        let groups = Dictionary(grouping: records.filter { $0.kind == .counter }, by: \.counterSession)
         for counters in groups.values {
             let sorted = counters.sorted { left, right in
                 if left.date != right.date { return left.date < right.date }
+                if (left.pinnedPredecessor == true) != (right.pinnedPredecessor == true) {
+                    return left.pinnedPredecessor == true
+                }
                 if left.input + left.output != right.input + right.output { return left.input + left.output < right.input + right.output }
                 if (left.baseline == true) != (right.baseline == true) { return right.baseline == true }
                 return left.id < right.id
@@ -180,6 +183,7 @@ struct UsageLedgerSummary: Codable, Sendable {
                 var delta = counter
                 delta.kind = .tokens
                 delta.baseline = nil
+                delta.counterSegment = nil
                 delta.input = max(0, input - read - write)
                 delta.output = output
                 delta.cacheRead = read

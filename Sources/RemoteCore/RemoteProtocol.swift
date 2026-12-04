@@ -40,16 +40,68 @@ public struct RemoteSessionSnapshot: Codable, Equatable, Sendable {
         return name.isEmpty || name == "/" ? "Unknown" : name
     }
 }
+public struct RemoteQuotaWindow: Codable, Equatable, Sendable {
+    public let usedPercent: Double
+    public let resetsAt: Date
+
+    public init(usedPercent: Double, resetsAt: Date) {
+        self.usedPercent = usedPercent
+        self.resetsAt = resetsAt
+    }
+}
+
+public struct RemoteAccountQuota: Codable, Equatable, Sendable {
+    public let observedAt: Date
+    public let fiveHour: RemoteQuotaWindow?
+    public let sevenDay: RemoteQuotaWindow?
+
+    public init(observedAt: Date, fiveHour: RemoteQuotaWindow? = nil, sevenDay: RemoteQuotaWindow? = nil) {
+        self.observedAt = observedAt
+        self.fiveHour = fiveHour
+        self.sevenDay = sevenDay
+    }
+
+    public func active(at now: Date) -> Self? {
+        let fiveHour = fiveHour.flatMap { $0.resetsAt > now && $0.resetsAt.timeIntervalSince1970.rounded(.down)
+                > observedAt.timeIntervalSince1970.rounded(.down) ? $0 : nil }
+        let sevenDay = sevenDay.flatMap { $0.resetsAt > now && $0.resetsAt.timeIntervalSince1970.rounded(.down)
+                > observedAt.timeIntervalSince1970.rounded(.down) ? $0 : nil }
+        guard fiveHour != nil || sevenDay != nil else { return nil }
+        return Self(observedAt: observedAt, fiveHour: fiveHour, sevenDay: sevenDay)
+    }
+}
+
 public struct RemoteSnapshot: Codable, Equatable, Sendable {
     public var version: Int
     public var observedAt: Date
     public var sessions: [RemoteSessionSnapshot]
     public var truncated: Bool
-    public init(version: Int = 1, observedAt: Date, sessions: [RemoteSessionSnapshot], truncated: Bool = false) {
+    public var claudeQuota: RemoteAccountQuota?
+    public var codexQuota: RemoteAccountQuota?
+    public var usage: [RemoteUsageObservation]?
+    public var usageSource: UUID?
+    public var usageIssue: RemoteUsageSourceID.Issue?
+    public init(
+        version: Int = 1, observedAt: Date, sessions: [RemoteSessionSnapshot], truncated: Bool = false,
+        claudeQuota: RemoteAccountQuota? = nil, codexQuota: RemoteAccountQuota? = nil
+    ) {
+        self.init(version: version, observedAt: observedAt, sessions: sessions, truncated: truncated,
+                  claudeQuota: claudeQuota, codexQuota: codexQuota, usage: nil)
+    }
+
+    public init(
+        version: Int = 1, observedAt: Date, sessions: [RemoteSessionSnapshot], truncated: Bool = false,
+        claudeQuota: RemoteAccountQuota? = nil, codexQuota: RemoteAccountQuota? = nil,
+        usage: [RemoteUsageObservation]?, usageSource: UUID? = nil
+    ) {
         self.version = version
         self.observedAt = observedAt
         self.sessions = sessions
         self.truncated = truncated
+        self.claudeQuota = claudeQuota
+        self.codexQuota = codexQuota
+        self.usage = usage
+        self.usageSource = usageSource
     }
 }
 public enum RemoteProtocolError: Error, LocalizedError, Sendable {
@@ -92,6 +144,21 @@ public enum RemoteFrameCodec {
         guard snapshot.sessions.count <= maxSessions, validDate(snapshot.observedAt) else {
             throw RemoteProtocolError.invalidFrame
         }
+        if let usage = snapshot.usage {
+            guard usage.count <= RemoteUsageObservation.batchLimit,
+                usage.allSatisfy({ $0.isValid && isUsageTimestampEligible($0, observedAt: snapshot.observedAt) })
+            else { throw RemoteProtocolError.invalidFrame }
+        }
+        for quota in [snapshot.claudeQuota, snapshot.codexQuota].compactMap({ $0 }) {
+            guard validDate(quota.observedAt), quota.observedAt <= snapshot.observedAt.addingTimeInterval(300),
+                quota.fiveHour != nil || quota.sevenDay != nil
+            else { throw RemoteProtocolError.invalidFrame }
+            for window in [quota.fiveHour, quota.sevenDay].compactMap({ $0 }) {
+                guard (0...100).contains(window.usedPercent), validDate(window.resetsAt),
+                    window.resetsAt.timeIntervalSince1970.rounded(.down) > quota.observedAt.timeIntervalSince1970.rounded(.down)
+                else { throw RemoteProtocolError.invalidFrame }
+            }
+        }
         var identities = Set<String>()
         for session in snapshot.sessions {
             guard !session.id.isEmpty, validString(session.id, bytes: 128), validString(session.cwd, bytes: 2048),
@@ -104,6 +171,10 @@ public enum RemoteFrameCodec {
             else { throw RemoteProtocolError.invalidFrame }
         }
     }
+    static func isUsageTimestampEligible(_ observation: RemoteUsageObservation, observedAt: Date) -> Bool {
+        observation.timestamp.rounded(.down) <= observedAt.timeIntervalSince1970.rounded(.down) + 300
+    }
+
     private static func validDate(_ value: Date) -> Bool {
         value.timeIntervalSince1970.isFinite && (946_684_800...4_102_444_800).contains(value.timeIntervalSince1970)
     }

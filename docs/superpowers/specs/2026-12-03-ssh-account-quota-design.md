@@ -1,0 +1,9 @@
+# SSH account quotas
+
+An expanded ZackEyes panel can show 5h and 7d account quotas from an enabled SSH host even when the local Mac has no agent account. A source control identifies the host and allows choosing local readings or a different connected host. The default shows the single connected host with quota data when the Mac is missing either agent's quota. Explicit selection stays on that host until the user changes it, including while it is reconnecting.
+
+Extend protocol v1 with optional Claude and Codex readings. Each reading contains an observation time and up to two windows with a used percentage and reset time. Keep the readings scoped to the host and clear them with that host's connection. Old helpers still provide sessions. The app suppresses expired windows, preserves each source's observation time and shows unknown values as missing. Account scope, window duration and range checks happen before rendering.
+
+Claude's remote statusLine writes a bounded quota record to the helper's private user directory. Explicit setup adds the status line with a backup when one is absent and preserves existing custom status lines. Codex's remote helper queries the authenticated local Codex app-server account API periodically. A separate worker with a deadline keeps the stream responsive. Only the official account scope and 300- or 10080-minute windows qualify. The quota fields are independent of transcript activity and credentials stay in the remote agent. The account picker applies to the expanded quota header. Local usage history and compact display retain their current data sources.
+
+Validate cached reads and protocol compatibility, Codex duration mapping, Claude settings preservation, connection updates and UI source selection. Exercise the macOS app and Linux helper with the existing Ubuntu host.

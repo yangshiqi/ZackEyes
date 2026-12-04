@@ -44,8 +44,12 @@ struct NotchRootView: View {
                         WelcomeOverlay()
                     } else {
                         VStack(spacing: 0) {
-                            UsageBarsView(usageTracker: usageTracker) {
-                                gearButton
+                            VStack(spacing: 4) {
+                                QuotaSourcePicker(viewModel: viewModel, local: usageTracker.snapshot)
+                                UsageBarsView(usageTracker: usageTracker,
+                                              snapshot: viewModel.displayedQuota(usageTracker.snapshot)) {
+                                    gearButton
+                                }
                             }
                             .padding(.horizontal, 16)
                             .padding(.top, 14)

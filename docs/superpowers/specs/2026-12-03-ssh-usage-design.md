@@ -1,0 +1,7 @@
+# SSH token usage
+
+SSH reports bounded batches of token observations for recent Claude and Codex transcripts, independently of session liveness and quota. The helper reads completed JSONL records and emits only bounded identifiers, project and model labels, absolute timestamps and token counts. Claude usage is keyed by message. Codex cumulative evidence is keyed by session and timestamp so the existing archive can merge copies before differencing. A continuation with an unknown predecessor starts with a non-billable baseline. Recent history is limited to the last 90 days and remains available on the Mac after disconnect. The app applies each batch idempotently in SQLite, scopes observations by the helper installation UUID, and uses the Mac calendar to bucket them. Records from deleted transcripts already seen by the Mac remain in history.
+
+The Usage page combines local and remote tokens, cache accounting and token rankings. The Today row combines local and remote counts regardless of selected quota source. Remote costs are estimates using local model prices. Remote activity durations and tool rankings stay outside the token-only protocol.
+
+The helper also scopes the Claude quota cache by configuration directory, accepts an explicit remote Codex executable and PATH, terminates the process group it launches, and omits windows that disappear at wire timestamp precision. A failing quota read does not remove the SSH session data.

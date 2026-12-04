@@ -74,6 +74,46 @@ struct CodexPaginatedUsageTests {
 }
 
 extension CodexPaginatedUsageTests {
+    @Test func reimportUpgradesStoredInheritedBaselineAndKeepsSameTimeParentUsage() async throws {
+        let root = try UsageLedgerStorageTests().folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let parentID = UUID().uuidString.lowercased()
+        let pageID = UUID().uuidString.lowercased()
+        let parent = root.appendingPathComponent("rollout-\(parentID).jsonl")
+        let page = root.appendingPathComponent("rollout-\(parentID)_\(pageID).jsonl")
+        let stamp = "2026-10-27T01:00:00Z"
+        let base = meta(id: parentID) + event(at: stamp, input: 10, cached: 0, output: 0)
+        let resumed = meta(id: parentID, base: parentID, offset: base.utf8.count)
+            + event(at: stamp, input: 1, cached: 0, output: 0)
+            + event(at: stamp, input: 10, cached: 0, output: 0)
+            + event(at: "2026-10-27T01:00:01Z", input: 11, cached: 0, output: 0)
+        try base.write(to: parent, atomically: true, encoding: .utf8)
+        try resumed.write(to: page, atomically: true, encoding: .utf8)
+        let db = UsageArchiveDatabase(url: root.appendingPathComponent("archive.sqlite"))
+        let importer = UsageArchiveImporter(database: db, throttle: false, codexRoot: root)
+        _ = try await importer.importFile(parent, agent: .codex, cutoff: nil)
+        let start = date(stamp)
+        var state = UsageLedgerParser.seed(objects: [["type": "session_meta", "payload": [
+            "id": parentID, "history_base": ["thread_id": parentID, "end_byte_offset": base.utf8.count],
+        ]]], agent: .codex, sourceID: "fixture", inherited: .init(usage: .init(input: 10, output: 0), date: start))
+        let firstRow = try #require(resumed.split(separator: "\n").dropFirst().first)
+        let firstObject = try #require(JSONSerialization.jsonObject(with: Data(firstRow.utf8)) as? [String: Any])
+        var saved = try #require(UsageLedgerParser.consume(objects: [firstObject], state: &state).first { $0.baseline == true })
+        saved.pinnedPredecessor = nil
+        saved.counterSegment = nil
+        let source = UsageLedgerRecord.identity(page.standardizedFileURL.path)
+        let parentSource = UsageLedgerRecord.identity(parent.standardizedFileURL.path)
+        let checkpoint = try #require(try await db.checkpoint(source: parentSource))
+        var oldCheckpoint = try #require(JSONSerialization.jsonObject(with: checkpoint) as? [String: Any])
+        oldCheckpoint["counterVersion"] = 2
+        try await db.apply(records: [saved], source: source, checkpoint: JSONSerialization.data(withJSONObject: oldCheckpoint))
+        #expect(try await importer.importFile(page, agent: .codex, cutoff: nil, upgradeOnly: true).bytesRead > 0)
+        #expect(try await importer.importFile(page, agent: .codex, cutoff: nil, upgradeOnly: true).bytesRead == 0)
+        let records = try await db.records(start: start, end: start.addingTimeInterval(10))
+        #expect(records.first { $0.id == saved.id }?.pinnedPredecessor == true)
+        #expect(UsageLedgerSummary.normalizedTokens(records).reduce(0) { $0 + $1.tokens } == 21)
+    }
+
     @Test func legacyCounterCanBeCorrectedToBaselineThenConfirmed() {
         var legacy = UsageLedgerRecord(id: "counter", session: "session", agent: .codex,
                                       project: "p", model: "m", date: Date(), kind: .counter, input: 500)

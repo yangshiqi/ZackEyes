@@ -17,6 +17,17 @@ struct RemoteHostsView: View {
             )
             .font(.system(size: 12)).foregroundStyle(.secondary)
             setupGuide(guide)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Account quotas and token usage").font(.headline)
+                Text("Remote Claude and Codex token counts are included in Usage. Recent history becomes available as it syncs.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                Text("Codex quotas use the signed-in Codex CLI on the remote host. For Claude, run this once on the remote host, then use Claude Code normally.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                Text("For a custom Codex installation, set codexExecutable and codexPath in ~/.zackeyes/remote.json on the remote host. For a custom Claude profile, set claudeConfigDirectory there.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                Text("~/.local/bin/zackeyes --configure-claude-quota")
+                    .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+            }
             Divider()
             if let message = manager.configurationError ?? error {
                 Text(message).foregroundStyle(AppColors.attention.color).font(.system(size: 12))
@@ -54,6 +65,9 @@ struct RemoteHostsView: View {
                         Text(status.label).font(.system(size: 11))
                             .foregroundStyle(
                                 status.phase == .failed ? AppColors.attention.color : .secondary)
+                        if let issue = status.usageIssue {
+                            Text(issue.message).font(.system(size: 11)).foregroundStyle(AppColors.attention.color)
+                        }
                         if status.phase == .failed {
                             Link("Troubleshoot SSH", destination: guide.documentationURL)
                                 .font(.system(size: 11))

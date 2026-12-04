@@ -1,4 +1,5 @@
 import Foundation
+import RemoteCore
 
 @MainActor
 public final class UsageLedgerService: ObservableObject {
@@ -20,6 +21,8 @@ public final class UsageLedgerService: ObservableObject {
     private var job: Task<Void, Never>?
     private var generation = 0
     private var refreshGeneration = 0
+    public weak var pricingStore: PricingStore?
+    public var onRemoteDailyUsage: (([DayUsage]) -> Void)?
     private var mode: UsageArchiveEngine.Mode = .automatic
 
     public convenience init(
@@ -74,7 +77,10 @@ public final class UsageLedgerService: ObservableObject {
                 mode = pending
                 isPaused = true
             }
-            guard !isPaused else { return }
+            guard !isPaused else {
+                await refresh()
+                return
+            }
             let due = try await engine.isDue(now: now(), calendar: calendar(), startup: startup)
             guard token == generation, !Task.isCancelled else { return }
             if due { begin(.automatic) } else { await refresh() }
@@ -95,30 +101,62 @@ public final class UsageLedgerService: ObservableObject {
         refreshGeneration += 1
         let refreshToken = refreshGeneration
         let token = generation
-        do {
-            var selected = days
-            var cachedReads = includeCacheReads
-            var zone = calendar()
-            var report = try await database.summary(
-                days: selected, now: now(), calendar: zone, includeCacheReads: cachedReads)
-            while selected != days || cachedReads != includeCacheReads
-                || UsageArchiveDatabase.zone(zone) != UsageArchiveDatabase.zone(calendar())
-            {
-                selected = days
-                cachedReads = includeCacheReads
-                zone = calendar()
-                report = try await database.summary(
-                    days: selected, now: now(), calendar: zone, includeCacheReads: cachedReads)
+        while token == generation, refreshToken == refreshGeneration, !Task.isCancelled {
+            let selected = days
+            let cachedReads = includeCacheReads
+            let zone = calendar()
+            let date = now()
+            let report: Result<(UsageLedgerSummary, Date?), Error>
+            do {
+                let summary = try await database.summary(
+                    days: selected, now: date, calendar: zone, includeCacheReads: cachedReads)
+                let last = try await engine.lastSettlement(calendar: zone)
+                report = .success((summary, last))
+            } catch {
+                report = .failure(error)
             }
-            let last = try await engine.lastSettlement(calendar: zone)
-            guard token == generation, refreshToken == refreshGeneration, !Task.isCancelled,
-                selected == days, cachedReads == includeCacheReads,
-                UsageArchiveDatabase.zone(zone) == UsageArchiveDatabase.zone(calendar())
-            else { return }
-            summary = report
-            settledThrough = last.flatMap { zone.date(byAdding: .day, value: -1, to: $0) }
-        } catch is CancellationError {} catch { if token == generation { errorMessage = error.localizedDescription } }
+            let live: Result<[DayUsage], Error>
+            do {
+                live = .success(try await database.remoteDaily(
+                    now: date, calendar: zone, pricing: pricingStore?.table ?? .empty))
+            } catch {
+                live = .failure(error)
+            }
+            guard token == generation, refreshToken == refreshGeneration, !Task.isCancelled else { return }
+            guard selected == days, cachedReads == includeCacheReads,
+                UsageArchiveDatabase.zone(zone) == UsageArchiveDatabase.zone(calendar()),
+                zone.isDate(date, inSameDayAs: now())
+            else { continue }
+            switch report {
+            case .success(let (summary, last)):
+                self.summary = summary
+                settledThrough = last.flatMap { zone.date(byAdding: .day, value: -1, to: $0) }
+            case .failure(let error):
+                if !(error is CancellationError) { errorMessage = error.localizedDescription }
+            }
+            switch live {
+            case .success(let usage): onRemoteDailyUsage?(usage)
+            case .failure(let error):
+                if !(error is CancellationError) { errorMessage = error.localizedDescription }
+            }
+            return
+        }
     }
+    public func receiveRemoteUsage(host: UUID, observations: [RemoteUsageObservation]) {
+        let token = generation
+        Task { [weak self] in
+            guard let self, token == self.generation else { return }
+            do {
+                let changed = try await self.database.applyRemote(
+                    observations, host: host, now: self.now(), calendar: self.calendar())
+                guard changed, token == self.generation else { return }
+                await self.refresh()
+            } catch is CancellationError {} catch {
+                if token == self.generation { self.errorMessage = error.localizedDescription }
+            }
+        }
+    }
+
     func updateNow() { begin(.automatic) }
     func importLegacy() { begin(.legacy) }
     func importHistory() { begin(.history) }
