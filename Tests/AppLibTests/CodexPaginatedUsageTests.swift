@@ -74,6 +74,48 @@ struct CodexPaginatedUsageTests {
 }
 
 extension CodexPaginatedUsageTests {
+    @Test(arguments: [false, true])
+    func newlyTrackedPageConfirmsPreviouslyUpgradedParent(inSameRun: Bool) async throws {
+        let root = try UsageLedgerStorageTests().folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let thread = UUID().uuidString.lowercased()
+        let parent = root.appendingPathComponent("rollout-\(thread).jsonl")
+        let page = root.appendingPathComponent("rollout-\(UUID()).jsonl")
+        let stamp = "2026-10-27T01:00:00Z"
+        let end = "2026-10-27T01:00:01Z"
+        let inherited = event(at: stamp, input: 10, cached: 0, output: 0)
+        let base = meta(id: thread) + inherited
+        try base.write(to: parent, atomically: true, encoding: .utf8)
+        let reset = inSameRun ? event(at: stamp, input: 1, cached: 0, output: 0) : ""
+        let resumed = meta(id: thread, base: thread, offset: base.utf8.count) + reset + inherited
+            + event(at: end, input: 11, cached: 0, output: 0)
+        try resumed.write(to: page, atomically: true, encoding: .utf8)
+        let original = UsageArchiveDatabase(url: root.appendingPathComponent("original.sqlite"))
+        let originalImporter = UsageArchiveImporter(database: original, throttle: false, codexRoot: root)
+        _ = try await originalImporter.importFile(parent, agent: .codex, cutoff: nil)
+        let source = UsageLedgerRecord.identity(parent.standardizedFileURL.path)
+        let saved = try #require(try await original.checkpoint(source: source))
+        var checkpoint = try #require(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        checkpoint.removeValue(forKey: "counterProvenance")
+        checkpoint["counterVersion"] = inSameRun ? 3 : 4
+        let limit = date(end).addingTimeInterval(1)
+        var old = try #require(try await original.records(start: date(stamp), end: limit).first)
+        old.counterIdentity = nil
+
+        let db = UsageArchiveDatabase(url: root.appendingPathComponent("archive.sqlite"))
+        try await db.apply(records: [old], source: source, checkpoint: JSONSerialization.data(withJSONObject: checkpoint))
+        let firstRun = UsageArchiveImporter(database: db, throttle: false, codexRoot: root)
+        await firstRun.beginRun()
+        #expect(try await firstRun.importFile(parent, agent: .codex, cutoff: nil, upgradeOnly: true).bytesRead == 0)
+        #expect(try await db.records(start: date(stamp), end: limit).first?.counterIdentity == nil)
+        let pageRun = inSameRun ? firstRun : UsageArchiveImporter(database: db, throttle: false, codexRoot: root)
+        _ = try await pageRun.importFile(page, agent: .codex, cutoff: nil)
+        let records = try await db.records(start: date(stamp), end: limit)
+        #expect(records.contains { $0.id == old.id && $0.counterIdentity == old.id })
+        #expect(UsageLedgerSummary.normalizedTokens(records).reduce(0) { $0 + $1.tokens } == (inSameRun ? 21 : 11))
+        #expect(try await pageRun.importFile(page, agent: .codex, cutoff: nil).bytesRead == 0)
+    }
+
     @Test func sharedCounterAnchorsBothPagesAndIsBilledOnce() async throws {
         let root = try UsageLedgerStorageTests().folder()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -137,6 +179,7 @@ extension CodexPaginatedUsageTests {
         let checkpoint = try #require(try await db.checkpoint(source: parentSource))
         var oldCheckpoint = try #require(JSONSerialization.jsonObject(with: checkpoint) as? [String: Any])
         oldCheckpoint["counterVersion"] = version
+        oldCheckpoint.removeValue(forKey: "counterProvenance")
         let archive = UsageArchiveDatabase(url: root.appendingPathComponent("old.sqlite"))
         var oldCounter = try #require(try await db.records(start: start, end: start.addingTimeInterval(10)).first)
         oldCounter.counterIdentity = nil
@@ -148,7 +191,7 @@ extension CodexPaginatedUsageTests {
         let upgrade = UsageArchiveImporter(database: archive, throttle: false, codexRoot: root)
         #expect(try await upgrade.importFile(page, agent: .codex, cutoff: nil, upgradeOnly: true).bytesRead > 0)
         if importParent {
-            #expect(try await upgrade.importFile(parent, agent: .codex, cutoff: nil, upgradeOnly: true).bytesRead > 0)
+            #expect(try await upgrade.importFile(parent, agent: .codex, cutoff: nil, upgradeOnly: true).bytesRead == 0)
         }
         #expect(try await upgrade.importFile(page, agent: .codex, cutoff: nil, upgradeOnly: true).bytesRead == 0)
         #expect(try await archive.apply(records: [saved, oldCounter]).isEmpty)

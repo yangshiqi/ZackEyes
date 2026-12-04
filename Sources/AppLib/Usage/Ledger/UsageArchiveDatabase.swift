@@ -165,15 +165,6 @@ actor UsageArchiveDatabase {
         return try !query("SELECT 1 FROM sources WHERE CASE WHEN json_valid(body) THEN json_extract(body,'$.historyIncomplete') ELSE 0 END = 1 LIMIT 1").isEmpty
     }
 
-    func paginatedCounterSessions() throws -> Set<String> {
-        try openDatabase()
-        let rows = try query("""
-            SELECT DISTINCT json_extract(body, '$.state.session') FROM sources
-            WHERE CASE WHEN json_valid(body) THEN json_type(body, '$.state.needsInheritedBaseline') IS NOT NULL ELSE 0 END
-            """)
-        return Set(rows.compactMap { $0.first.flatMap { String(data: $0, encoding: .utf8) } })
-    }
-
     func metadata(_ key: String) throws -> Data? {
         try openDatabase()
         return try query("SELECT body FROM metadata WHERE key=?", [.text(key)]).first?.first
