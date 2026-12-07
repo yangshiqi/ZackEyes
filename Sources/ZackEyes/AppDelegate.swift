@@ -407,6 +407,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         remoteManager.onUsage = { [weak ledger] host, observations in
             ledger?.receiveRemoteUsage(host: host, observations: observations)
         }
+        remoteManager.onSessionFinished = { session in
+            NotificationManager.shared.notifySessionFinished(
+                sessionId: session.id, agent: session.agent, projectName: session.displayName,
+                lastPrompt: nil, remoteHostName: session.remoteHostName
+            )
+        }
         remoteManager.start()
 
         // 5. Hook Installer (silent, best-effort) — same path as the Hook

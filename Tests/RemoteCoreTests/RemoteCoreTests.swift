@@ -230,7 +230,9 @@ struct RemoteCoreTests {
                     "message": ["stop_reason": "end_turn", "content": "PRIVATE-REPLY"],
                 ],
             ], to: file)
-        #expect(try scanner.snapshot(now: now).sessions.first?.state == .idle)
+        let completed = try scanner.snapshot(now: now)
+        #expect(completed.sessions.first?.state == .idle)
+        try expectCompletion(in: completed, at: stamp(0))
     }
     @Test func codexMetadataAndRecordedTaskStates() throws {
         let r = try root()
@@ -255,7 +257,25 @@ struct RemoteCoreTests {
                     "payload": ["type": "task_complete", "last_agent_message": "PRIVATE"],
                 ]
             ], to: file)
-        #expect(try scanner.snapshot(now: now).sessions.first?.state == .idle)
+        let completed = try scanner.snapshot(now: now)
+        #expect(completed.sessions.first?.state == .idle)
+        try expectCompletion(in: completed, at: stamp(0))
+
+        for type in ["task_aborted", "task_failed", "task_complete"] {
+            try write(objects + [
+                ["type": "event_msg", "timestamp": stamp(0), "payload": ["type": type]]
+            ], to: file)
+            try expectCompletion(in: scanner.snapshot(now: now), at: nil)
+        }
+    }
+
+    private func expectCompletion(in snapshot: RemoteSnapshot, at timestamp: String?) throws {
+        let frame = try RemoteFrameCodec.encode(snapshot)
+        let decoded = try RemoteFrameCodec.decode(frame)
+        let json = try #require(JSONSerialization.jsonObject(with: RemoteFrameCodec.encode(decoded)) as? [String: Any])
+        let sessions = try #require(json["sessions"] as? [[String: Any]])
+        #expect(sessions.first?["last_completed_at"] as? String == timestamp)
+        #expect(!String(decoding: frame, as: UTF8.self).contains("PRIVATE"))
     }
     @Test func recencySymlinksEmptyAndUnknownAreHonest() throws {
         let r = try root()

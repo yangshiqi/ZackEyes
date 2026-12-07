@@ -2,6 +2,12 @@ import Foundation
 import RemoteCore
 import Shared
 
+extension RemoteHost {
+    func sessionID(for session: RemoteSessionSnapshot) -> String {
+        "remote:\(id.uuidString):\(session.agent.rawValue):\(session.id)"
+    }
+}
+
 extension SessionStore {
     /// Complete replacement for exactly one host; no bridge events, responders,
     /// process identities, transcript paths, usage or journal side effects.
@@ -9,7 +15,7 @@ extension SessionStore {
         try RemoteFrameCodec.validate(snapshot)
         var updated = sessions.filter { $0.value.remoteHostID != host.id }
         for remote in snapshot.sessions {
-            let id = "remote:\(host.id.uuidString):\(remote.agent.rawValue):\(remote.id)"
+            let id = host.sessionID(for: remote)
             let state: SessionState
             switch remote.state {
             case .working: state = .working

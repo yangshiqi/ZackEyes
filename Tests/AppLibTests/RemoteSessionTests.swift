@@ -131,6 +131,68 @@ import Testing
         #expect(manager.statuses.isEmpty)
         manager.stop()
     }
+
+    @Test func managerNotifiesOnlyFreshCompletionsOnTheCurrentSSHConnection() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let channel = TestRemoteChannel()
+        let store = SessionStore()
+        let manager = RemoteHostManager(
+            sessionStore: store, store: RemoteHostStore(url: root.appendingPathComponent("hosts.json")),
+            connect: { _ in channel.open() }, sleep: { _ in })
+        defer { manager.stop() }
+        var updates = 0
+        var finished: [SessionInfo] = []
+        manager.onChange = { updates += 1 }
+        manager.onSessionFinished = { finished.append($0) }
+        let host = RemoteHost(name: "Build server", destination: "server")
+        try manager.saveHost(host)
+        manager.start()
+        try await until { channel.opened == 1 }
+
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        func send(_ second: Double, sessions: [RemoteSessionSnapshot]) async throws {
+            let expected = updates + 1
+            channel.send(try RemoteFrameCodec.decode(RemoteFrameCodec.encode(
+                RemoteSnapshot(observedAt: start.addingTimeInterval(second), sessions: sessions))))
+            try await until { updates == expected }
+        }
+        func session(_ id: String, _ state: RemoteSessionState, completed: Double? = nil) -> RemoteSessionSnapshot {
+            let completedAt = completed.map { start.addingTimeInterval($0) }
+            return RemoteSessionSnapshot(id: id, agent: .codex, state: state, cwd: "/work/Project",
+                                         lastActivity: completedAt ?? start, lastCompletedAt: completedAt)
+        }
+
+        let historical = session("historical", .idle, completed: 0)
+        let active = session("active", .working)
+        try await send(0, sessions: [historical, active])
+        #expect(finished.isEmpty)
+
+        // A completion just after the preceding sample can share its encoded second.
+        let completed = session("active", .idle, completed: 0)
+        try await send(5, sessions: [historical, completed])
+        #expect(finished.map(\.id) == ["remote:\(host.id.uuidString):codex:active"])
+        #expect(finished.first?.remoteHostName == host.name)
+        #expect(finished.first?.displayName == "Project")
+
+        try await send(10, sessions: [completed])
+        try await send(15, sessions: [])
+        try await send(20, sessions: [completed, session("cancelled-or-old-helper", .working)])
+        try await send(25, sessions: [session("cancelled-or-old-helper", .idle)])
+        #expect(finished.count == 1)
+
+        // The agent may already be working on the next turn by the next poll.
+        try await send(30, sessions: [session("fast", .working, completed: 28)])
+        #expect(finished.map(\.id).last == "remote:\(host.id.uuidString):codex:fast")
+        #expect(finished.count == 2)
+
+        channel.disconnect()
+        try await until { channel.opened == 2 }
+        try await send(40, sessions: [session("offline", .idle, completed: 39)])
+        try await send(45, sessions: [session("offline", .idle, completed: 39)])
+        #expect(finished.count == 2)
+    }
+
     @Test func connectionOnlyVisibilityAndRemoteWaitingText() {
         let model = NotchViewModel(sessionStore: SessionStore())
         let host = RemoteHost(name: "Server", destination: "server")
@@ -188,6 +250,7 @@ private final class TestRemoteChannel: @unchecked Sendable {
             }, waitForExit: {})
     }
     func send(_ snapshot: RemoteSnapshot) { lock.withLock { continuation?.yield(snapshot) } }
+    func disconnect() { lock.withLock { continuation?.finish() } }
     private final class CancellationToken: @unchecked Sendable {
         let lock = NSLock()
         var used = false

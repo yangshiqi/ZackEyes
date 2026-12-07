@@ -148,19 +148,22 @@ public final class NotificationManager: NSObject, UNUserNotificationCenterDelega
         sessionId: String,
         agent: AgentKind,
         projectName: String,
-        lastPrompt: String?
+        lastPrompt: String?,
+        remoteHostName: String? = nil
     ) {
         let content = UNMutableNotificationContent()
         content.title = "\(Self.agentTag(agent)) \(Self.displaySafe(projectName)) — done"
-        let body = Self.sanitizePrompt(lastPrompt)
-        content.body = body
+        if let remoteHostName {
+            content.body = "\(Self.agentName(agent)) finished its turn on \(Self.displaySafe(remoteHostName))."
+        } else {
+            content.body = Self.sanitizePrompt(lastPrompt)
+            content.userInfo = ["sessionId": sessionId]
+        }
         if playThemeSound() {
             content.sound = nil
         } else {
             content.sound = .default
         }
-        content.userInfo = ["sessionId": sessionId]
-
         let request = UNNotificationRequest(
             identifier: "session-done-\(sessionId)-\(Int(Date().timeIntervalSince1970))",
             content: content,

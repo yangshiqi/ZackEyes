@@ -39,6 +39,7 @@ public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
     @Published public private(set) var configurationError: String?
     public var onChange: (() -> Void)?
     public var onUsage: ((UUID, [RemoteUsageObservation]) -> Void)?
+    public var onSessionFinished: ((SessionInfo) -> Void)?
     private let sessionStore: SessionStore
     private let store: RemoteHostStore
     private let connect: Connector
@@ -132,12 +133,16 @@ public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
             do {
                 let current = try connect(host)
                 connection = current
+                var completions = CompletionCursor()
                 try await withTaskCancellationHandler {
                     for try await snapshot in current.snapshots {
                         guard !Task.isCancelled, generations[host.id] == generation else { break }
                         try sessionStore.replaceRemoteSessions(host: host, snapshot: snapshot)
                         failures = 0
                         setStatus(host, phase: .connected, snapshot: snapshot)
+                        for id in completions.advance(snapshot, host: host) {
+                            if let session = sessionStore.sessions[id] { onSessionFinished?(session) }
+                        }
                         if let usage = snapshot.usage, !usage.isEmpty { onUsage?(snapshot.usageSource ?? host.id, usage) }
                     }
                     throw RemoteHostError.disconnected("SSH stream ended. Retrying…")
@@ -156,6 +161,33 @@ public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
             do { try await sleep(delay) } catch { return }
         }
     }
+
+    private struct CompletionCursor {
+        private var observedThrough: Date?
+        private var completedAtBoundary: Set<String> = []
+
+        mutating func advance(_ snapshot: RemoteSnapshot, host: RemoteHost) -> [String] {
+            if let observedThrough, snapshot.observedAt <= observedThrough { return [] }
+            var finished: [String] = []
+            var nextBoundary: Set<String> = []
+            for session in snapshot.sessions {
+                guard let completed = session.lastCompletedAt, completed <= snapshot.observedAt else { continue }
+                let id = host.sessionID(for: session)
+                if completed == snapshot.observedAt { nextBoundary.insert(id) }
+                // Wire dates have second precision. A completion just after the
+                // preceding sample can share its second with that sample.
+                if let observedThrough, completed >= observedThrough,
+                    completed > observedThrough || !completedAtBoundary.contains(id)
+                {
+                    finished.append(id)
+                }
+            }
+            observedThrough = snapshot.observedAt
+            completedAtBoundary = nextBoundary
+            return finished
+        }
+    }
+
     private func setStatus(
         _ host: RemoteHost, phase: RemoteHostStatus.Phase, message: String? = nil, snapshot: RemoteSnapshot? = nil
     ) {

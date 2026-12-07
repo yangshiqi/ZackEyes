@@ -108,6 +108,7 @@ public struct RemoteTranscriptScanner: Sendable {
         let plain = ISO8601DateFormatter()
         var questions = Set<String>()
         var sawActivity = false
+        var isCodexChild = false
         for (index, text) in regions.enumerated() {
             if index > 0 {
                 // The omitted middle may contain completion/cancellation. Keep
@@ -121,6 +122,7 @@ public struct RemoteTranscriptScanner: Sendable {
                 session.reasoningEffort = nil
                 session.tool = nil
                 session.lastActivity = modified
+                session.lastCompletedAt = nil
                 sawActivity = false
             }
             for line in text.split(separator: "\n") {
@@ -134,6 +136,11 @@ public struct RemoteTranscriptScanner: Sendable {
                     if type == "session_meta" {
                         session.id = clean(payload["id"] as? String, bytes: 128) ?? session.id
                         session.cwd = clean(payload["cwd"] as? String, bytes: 2048) ?? session.cwd
+                        let source = payload["source"] as? [String: Any]
+                        let subagent = source?["subagent"] as? [String: Any]
+                        let spawn = subagent?["thread_spawn"] as? [String: Any]
+                        isCodexChild = [payload["parent_thread_id"], spawn?["parent_thread_id"]]
+                            .contains { ($0 as? String)?.isEmpty == false }
                     }
                     if type == "turn_context" {
                         updateCodexMetadata(payload, effortKey: "effort", session: &session)
@@ -190,6 +197,9 @@ public struct RemoteTranscriptScanner: Sendable {
                         if ["end_turn", "stop_sequence"].contains(message["stop_reason"] as? String ?? "") {
                             session.state = .idle
                             questions.removeAll()
+                            if obj["isSidechain"] as? Bool != true {
+                                session.lastCompletedAt = at
+                            }
                         }
                     } else if type == "system", obj["subtype"] as? String == "turn_duration" {
                         session.state = .idle
@@ -197,7 +207,8 @@ public struct RemoteTranscriptScanner: Sendable {
                         activity = true
                     }
                 } else if type == "event_msg" {
-                    switch payload["type"] as? String ?? "" {
+                    let eventType = payload["type"] as? String ?? ""
+                    switch eventType {
                     case "thread_settings_applied", "session_configured":
                         let settings = payload["thread_settings"] as? [String: Any] ?? payload
                         updateCodexMetadata(settings, effortKey: "reasoning_effort", session: &session)
@@ -209,6 +220,11 @@ public struct RemoteTranscriptScanner: Sendable {
                         session.state = .idle
                         questions.removeAll()
                         activity = true
+                        if eventType == "task_complete", !isCodexChild,
+                            CodexCompletionPolicy.shouldNotifyUser(forTaskCompleteMessage: payload["last_agent_message"] as? String)
+                        {
+                            session.lastCompletedAt = at
+                        }
                     case "error", "task_failed":
                         session.state = .error
                         activity = true

@@ -15,11 +15,12 @@ public struct RemoteSessionSnapshot: Codable, Equatable, Sendable {
     public var permissionMode: String?
     public var reasoningEffort: String?
     public var lastActivity: Date
+    public var lastCompletedAt: Date?
     public init(
         id: String, agent: RemoteAgent, state: RemoteSessionState, cwd: String? = nil,
         model: String? = nil, tool: String? = nil, lastActivity: Date,
         approvalPolicy: String? = nil, sandboxType: String? = nil, permissionMode: String? = nil,
-        reasoningEffort: String? = nil
+        reasoningEffort: String? = nil, lastCompletedAt: Date? = nil
     ) {
         self.id = id
         self.agent = agent
@@ -32,6 +33,7 @@ public struct RemoteSessionSnapshot: Codable, Equatable, Sendable {
         self.permissionMode = permissionMode
         self.reasoningEffort = reasoningEffort
         self.lastActivity = lastActivity
+        self.lastCompletedAt = lastCompletedAt
     }
     public var projectName: String {
         guard let cwd, !cwd.isEmpty else { return "Unknown" }
@@ -169,6 +171,10 @@ public enum RemoteFrameCodec {
                 session.lastActivity <= snapshot.observedAt.addingTimeInterval(300),
                 identities.insert("\(session.agent.rawValue):\(session.id)").inserted
             else { throw RemoteProtocolError.invalidFrame }
+            if let completed = session.lastCompletedAt {
+                guard validDate(completed), completed <= session.lastActivity
+                else { throw RemoteProtocolError.invalidFrame }
+            }
         }
     }
     static func isUsageTimestampEligible(_ observation: RemoteUsageObservation, observedAt: Date) -> Bool {

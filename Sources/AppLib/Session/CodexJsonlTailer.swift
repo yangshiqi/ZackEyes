@@ -1,4 +1,5 @@
 import Foundation
+import RemoteCore
 import Shared
 
 /// Real-time fallback for codex sessions whose owning TUI process started
@@ -396,7 +397,7 @@ extension CodexJsonlTailer {
                     durationMs: durationMs,
                     transcriptPath: transcriptPath,
                     turnId: turnId,
-                    shouldNotifyUser: shouldNotifyUser(forTaskCompleteMessage: lastMsg)
+                    shouldNotifyUser: CodexCompletionPolicy.shouldNotifyUser(forTaskCompleteMessage: lastMsg)
                 )))
 
             case "token_count":
@@ -470,27 +471,6 @@ extension CodexJsonlTailer {
             return formatter.date(from: raw)
         }
         return nil
-    }
-
-    private nonisolated static func shouldNotifyUser(forTaskCompleteMessage rawMessage: String?) -> Bool {
-        guard let message = rawMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !message.isEmpty else {
-            return false
-        }
-        return !isInternalDecisionMessage(message)
-    }
-
-    private nonisolated static func isInternalDecisionMessage(_ message: String) -> Bool {
-        guard let data = message.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let outcome = dict["outcome"] as? String,
-              outcome == "allow" || outcome == "deny" else {
-            return false
-        }
-        if dict.count == 1 { return true }
-        return dict["risk_level"] != nil
-            || dict["user_authorization"] != nil
-            || dict["rationale"] != nil
     }
 
     /// Convert an untrusted Double token/window count to a safe, clamped Int so a
