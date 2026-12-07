@@ -155,6 +155,33 @@ struct RemoteCoreTests {
             try RemoteFrameCodec.decode(RemoteFrameCodec.encode(RemoteSnapshot(observedAt: now, sessions: []))).sessions
                 .isEmpty)
     }
+
+    @Test func exportsOnlyTheRecordedSessionTitles() throws {
+        let r = try root()
+        defer { try? FileManager.default.removeItem(at: r) }
+        let claude = r.appendingPathComponent("claude")
+        let codex = r.appendingPathComponent("codex/sessions")
+        let index = r.appendingPathComponent("codex/session_index.jsonl")
+        try write([
+            ["type": "user", "timestamp": stamp(-5), "message": ["content": "PRIVATE-PROMPT"]],
+            ["type": "custom-title", "sessionId": "claude-id", "customTitle": "部署验证"],
+            ["type": "ai-title", "sessionId": "claude-id", "aiTitle": "Do not override the custom title"],
+        ], to: claude.appendingPathComponent("claude-id.jsonl"))
+        try write([
+            ["type": "session_meta", "payload": ["id": "codex-id"]],
+            ["type": "event_msg", "timestamp": stamp(-1), "payload": ["type": "task_started"]],
+        ], to: codex.appendingPathComponent("rollout.jsonl"))
+        try write([["id": "codex-id", "thread_name": "Old name"],
+                   ["id": "codex-id", "thread_name": " New\u{202E} name\n "]], to: index)
+        var scanner = RemoteTranscriptScanner(claudeRoot: claude, codexRoot: codex)
+        let snapshot = try scanner.snapshot(now: now)
+        let frame = try RemoteFrameCodec.encode(snapshot)
+        let object = try #require(JSONSerialization.jsonObject(with: frame) as? [String: Any])
+        let sessions = try #require(object["sessions"] as? [[String: Any]])
+        #expect(sessions.first { $0["agent"] as? String == "claude" }?["title"] as? String == "部署验证")
+        #expect(sessions.first { $0["agent"] as? String == "codex" }?["title"] as? String == "New name")
+        #expect(!String(decoding: frame, as: UTF8.self).contains("PRIVATE-PROMPT"))
+    }
     @Test func rejectsOversizeVersionDuplicateAndContentInjection() throws {
         var bad = fixture()
         bad.version = 2

@@ -41,7 +41,8 @@ import Testing
         let frame = Data("""
         {"version":1,"observed_at":"2026-10-15T08:00:00Z","truncated":false,"sessions":[
           {"id":"yolo","agent":"codex","state":"working","last_activity":"2026-10-15T08:00:00Z",
-           "approval_policy":"never","sandbox_type":"danger-full-access","reasoning_effort":"high"}]}
+           "approval_policy":"never","sandbox_type":"danger-full-access","reasoning_effort":"high",
+           "title":"Review deployment"}]}
         """.utf8)
         let store = SessionStore()
         let host = RemoteHost(name: "Remote", destination: "remote")
@@ -49,6 +50,8 @@ import Testing
         let session = try #require(store.sessions.values.first)
         #expect(session.permissionRisk == .yolo)
         #expect(session.reasoningEffort == "high")
+        #expect(session.remoteTitle == "Review deployment")
+        #expect(session.lastUserPrompt == nil)
         #expect(session.pendingPermission == nil)
         #expect(session.claudePid == nil)
     }

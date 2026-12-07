@@ -251,17 +251,14 @@ struct NotchExpandedView: View {
                         .sessionCardTextStyle(.timestamp)
                 }
 
-                // Row 1.5: session context — user prompt (identifies the session)
-                // Falls back to reading the Bridge's title cache, then buddy tagline.
-                Text(truncate(
-                    session.lastUserPrompt
-                        ?? (session.source == .remote ? nil : Self.readCachedPrompt(sessionId: session.id))
-                        ?? buddy.tagline,
-                    length: 50
-                ))
+                let context = session.source == .remote
+                    ? session.remoteTitle
+                    : session.lastUserPrompt ?? Self.readCachedPrompt(sessionId: session.id)
+                Text(truncate(context ?? buddy.tagline, length: 50))
                     .sessionCardTextStyle(.context)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .help(session.remoteTitle ?? "")
 
                 if session.source == .remote {
                     Text("\(session.remoteHostName ?? "Remote host") · \(session.remoteObservedState?.rawValue ?? "unknown") · observed")

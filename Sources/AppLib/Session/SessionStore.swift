@@ -144,6 +144,7 @@ public struct SessionInfo: Identifiable {
     public var source: SessionSource = .live
     public var remoteHostID: UUID?
     public var remoteHostName: String?
+    public var remoteTitle: String?
     public var remoteObservedState: RemoteSessionState?
     public var tasks: [TaskItem] = []
     public var claudePid: Int?   // PID of the claude/codex process (from bridge ppid)

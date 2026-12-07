@@ -84,9 +84,15 @@ public struct RemoteTranscriptScanner: Sendable {
         let ordered = sessions.values.sorted {
             $0.lastActivity == $1.lastActivity ? $0.id < $1.id : $0.lastActivity > $1.lastActivity
         }
+        var visible = Array(ordered.prefix(RemoteFrameCodec.maxSessions))
+        if visible.contains(where: { $0.agent == .codex }) {
+            let titles = codexTitles()
+            for index in visible.indices where visible[index].agent == .codex {
+                visible[index].title = titles[visible[index].id]
+            }
+        }
         let snapshot = RemoteSnapshot(
-            observedAt: now, sessions: Array(ordered.prefix(RemoteFrameCodec.maxSessions)),
-            truncated: ordered.count > RemoteFrameCodec.maxSessions)
+            observedAt: now, sessions: visible, truncated: ordered.count > RemoteFrameCodec.maxSessions)
         try RemoteFrameCodec.validate(snapshot)
         return snapshot
     }
@@ -98,6 +104,31 @@ public struct RemoteTranscriptScanner: Sendable {
         while result.utf8.count > bytes { result.removeLast() }
         return result.isEmpty ? nil : result
     }
+
+    private static func cleanTitle(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let text = String(String.UnicodeScalarView(raw.unicodeScalars.filter {
+            $0.properties.generalCategory != .format
+        }))
+        return clean(text.split(whereSeparator: \.isWhitespace).joined(separator: " "),
+                     bytes: RemoteSessionSnapshot.titleByteLimit)
+    }
+
+    private func codexTitles() -> [String: String] {
+        let index = codexRoot.deletingLastPathComponent().appendingPathComponent("session_index.jsonl")
+        guard let regions = try? Self.readMetadata(index) else { return [:] }
+        var titles: [String: String] = [:]
+        for region in regions {
+            for line in region.split(separator: "\n") {
+                guard let row = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+                    let id = row["id"] as? String, let title = row["thread_name"] as? String
+                else { continue }
+                titles[id] = Self.cleanTitle(title)
+            }
+        }
+        return titles
+    }
+
     private static func parse(regions: [String], agent: RemoteAgent, id: String, modified: Date, now: Date)
         -> RemoteSessionSnapshot
     {
@@ -109,6 +140,8 @@ public struct RemoteTranscriptScanner: Sendable {
         var questions = Set<String>()
         var sawActivity = false
         var isCodexChild = false
+        var claudeCustomTitle: String?
+        var claudeAITitle: String?
         for (index, text) in regions.enumerated() {
             if index > 0 {
                 // The omitted middle may contain completion/cancellation. Keep
@@ -132,6 +165,13 @@ public struct RemoteTranscriptScanner: Sendable {
                 let type = obj["type"] as? String ?? ""
                 let payload = obj["payload"] as? [String: Any] ?? [:]
                 if let cwd = obj["cwd"] as? String { session.cwd = clean(cwd, bytes: 2048) }
+                if agent == .claude, obj["sessionId"] as? String == session.id {
+                    switch type {
+                    case "custom-title": claudeCustomTitle = cleanTitle(obj["customTitle"] as? String)
+                    case "ai-title": claudeAITitle = cleanTitle(obj["aiTitle"] as? String)
+                    default: break
+                    }
+                }
                 if agent == .codex {
                     if type == "session_meta" {
                         session.id = clean(payload["id"] as? String, bytes: 128) ?? session.id
@@ -251,6 +291,7 @@ public struct RemoteTranscriptScanner: Sendable {
                 }
             }
         }
+        session.title = claudeCustomTitle ?? claudeAITitle
         return session
     }
     private static func updateCodexMetadata(

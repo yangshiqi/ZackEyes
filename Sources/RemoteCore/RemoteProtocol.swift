@@ -4,9 +4,11 @@ public enum RemoteAgent: String, Codable, Sendable { case claude, codex }
 public enum RemoteSessionState: String, Codable, Sendable { case unknown, working, waiting, idle, error }
 
 public struct RemoteSessionSnapshot: Codable, Equatable, Sendable {
+    static let titleByteLimit = 240
     public var id: String
     public var agent: RemoteAgent
     public var state: RemoteSessionState
+    public var title: String?
     public var cwd: String?
     public var model: String?
     public var tool: String?
@@ -20,11 +22,12 @@ public struct RemoteSessionSnapshot: Codable, Equatable, Sendable {
         id: String, agent: RemoteAgent, state: RemoteSessionState, cwd: String? = nil,
         model: String? = nil, tool: String? = nil, lastActivity: Date,
         approvalPolicy: String? = nil, sandboxType: String? = nil, permissionMode: String? = nil,
-        reasoningEffort: String? = nil, lastCompletedAt: Date? = nil
+        reasoningEffort: String? = nil, lastCompletedAt: Date? = nil, title: String? = nil
     ) {
         self.id = id
         self.agent = agent
         self.state = state
+        self.title = title
         self.cwd = cwd
         self.model = model
         self.tool = tool
@@ -164,6 +167,8 @@ public enum RemoteFrameCodec {
         var identities = Set<String>()
         for session in snapshot.sessions {
             guard !session.id.isEmpty, validString(session.id, bytes: 128), validString(session.cwd, bytes: 2048),
+                validString(session.title, bytes: RemoteSessionSnapshot.titleByteLimit),
+                session.title?.unicodeScalars.contains(where: { $0.properties.generalCategory == .format }) != true,
                 validString(session.model, bytes: 128), validString(session.tool, bytes: 128),
                 validString(session.approvalPolicy, bytes: 128), validString(session.sandboxType, bytes: 128),
                 validString(session.permissionMode, bytes: 128), validString(session.reasoningEffort, bytes: 32),

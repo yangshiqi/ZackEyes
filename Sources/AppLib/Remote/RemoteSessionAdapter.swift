@@ -28,6 +28,7 @@ extension SessionStore {
             session.source = .remote
             session.remoteHostID = host.id
             session.remoteHostName = host.name
+            session.remoteTitle = remote.title
             session.remoteObservedState = remote.state
             session.lastActiveAt = remote.lastActivity
             session.currentToolName = remote.tool
