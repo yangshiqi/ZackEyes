@@ -1,6 +1,11 @@
 import Foundation
 import RemoteCore
 
+public enum RemoteSessionAlert: Hashable, Sendable {
+    case waitingForInput
+    case failure(RemoteFailureCategory)
+}
+
 public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
     public enum Phase: String, Sendable { case disabled, connecting, connected, failed }
     public var host: RemoteHost
@@ -39,6 +44,8 @@ public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
     @Published public private(set) var configurationError: String?
     public var onChange: (() -> Void)?
     public var onUsage: ((UUID, [RemoteUsageObservation]) -> Void)?
+    public var onSessionFinished: ((SessionInfo) -> Void)?
+    public var onSessionAlert: ((SessionInfo, RemoteSessionAlert) -> Void)?
     private let sessionStore: SessionStore
     private let store: RemoteHostStore
     private let connect: Connector
@@ -132,12 +139,20 @@ public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
             do {
                 let current = try connect(host)
                 connection = current
+                var events = SessionEventCursor()
                 try await withTaskCancellationHandler {
                     for try await snapshot in current.snapshots {
                         guard !Task.isCancelled, generations[host.id] == generation else { break }
                         try sessionStore.replaceRemoteSessions(host: host, snapshot: snapshot)
                         failures = 0
                         setStatus(host, phase: .connected, snapshot: snapshot)
+                        for event in events.advance(snapshot, host: host) {
+                            guard let session = sessionStore.sessions[event.sessionID] else { continue }
+                            switch event.kind {
+                            case .finished: onSessionFinished?(session)
+                            case .alert(let alert): onSessionAlert?(session, alert)
+                            }
+                        }
                         if let usage = snapshot.usage, !usage.isEmpty { onUsage?(snapshot.usageSource ?? host.id, usage) }
                     }
                     throw RemoteHostError.disconnected("SSH stream ended. Retrying…")
@@ -156,6 +171,47 @@ public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
             do { try await sleep(delay) } catch { return }
         }
     }
+
+    private struct SessionEvent: Hashable {
+        enum Kind: Hashable {
+            case finished
+            case alert(RemoteSessionAlert)
+        }
+        let sessionID: String
+        let kind: Kind
+    }
+
+    private struct SessionEventCursor {
+        private var baseline: Date?
+        private var latestSeen: [SessionEvent: Date] = [:]
+
+        mutating func advance(_ snapshot: RemoteSnapshot, host: RemoteHost) -> [SessionEvent] {
+            let cutoff = baseline ?? snapshot.observedAt
+            defer { baseline = cutoff }
+            var fresh: [SessionEvent] = []
+            for session in snapshot.sessions {
+                let sessionID = host.sessionID(for: session)
+                var candidates: [(Date?, SessionEvent.Kind)] = [
+                    (session.lastCompletedAt, .finished),
+                    (session.waitingSince, .alert(.waitingForInput)),
+                ]
+                if let failure = session.lastFailure {
+                    candidates.append((failure.occurredAt, .alert(.failure(failure.category))))
+                }
+                for (timestamp, kind) in candidates {
+                    guard let timestamp, timestamp >= cutoff, timestamp <= snapshot.observedAt else { continue }
+                    let event = SessionEvent(sessionID: sessionID, kind: kind)
+                    if let seen = latestSeen[event], timestamp <= seen { continue }
+                    latestSeen[event] = timestamp
+                    // The first frame seeds the baseline. Later frames can reveal
+                    // a newly completed record with an older timestamp.
+                    if baseline != nil { fresh.append(event) }
+                }
+            }
+            return fresh
+        }
+    }
+
     private func setStatus(
         _ host: RemoteHost, phase: RemoteHostStatus.Phase, message: String? = nil, snapshot: RemoteSnapshot? = nil
     ) {

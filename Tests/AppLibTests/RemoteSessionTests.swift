@@ -41,7 +41,8 @@ import Testing
         let frame = Data("""
         {"version":1,"observed_at":"2026-10-15T08:00:00Z","truncated":false,"sessions":[
           {"id":"yolo","agent":"codex","state":"working","last_activity":"2026-10-15T08:00:00Z",
-           "approval_policy":"never","sandbox_type":"danger-full-access","reasoning_effort":"high"}]}
+           "approval_policy":"never","sandbox_type":"danger-full-access","reasoning_effort":"high",
+           "title":"Review deployment"}]}
         """.utf8)
         let store = SessionStore()
         let host = RemoteHost(name: "Remote", destination: "remote")
@@ -49,6 +50,8 @@ import Testing
         let session = try #require(store.sessions.values.first)
         #expect(session.permissionRisk == .yolo)
         #expect(session.reasoningEffort == "high")
+        #expect(session.remoteTitle == "Review deployment")
+        #expect(session.lastUserPrompt == nil)
         #expect(session.pendingPermission == nil)
         #expect(session.claudePid == nil)
     }
@@ -131,6 +134,93 @@ import Testing
         #expect(manager.statuses.isEmpty)
         manager.stop()
     }
+
+    @Test func managerNotifiesOnlyFreshSessionEventsOnTheCurrentSSHConnection() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let channel = TestRemoteChannel()
+        let store = SessionStore()
+        let manager = RemoteHostManager(
+            sessionStore: store, store: RemoteHostStore(url: root.appendingPathComponent("hosts.json")),
+            connect: { _ in channel.open() }, sleep: { _ in })
+        defer { manager.stop() }
+        var updates = 0
+        var finished: [SessionInfo] = []
+        var alerts: [RemoteSessionAlert] = []
+        manager.onChange = { updates += 1 }
+        manager.onSessionFinished = { finished.append($0) }
+        manager.onSessionAlert = { _, alert in alerts.append(alert) }
+        let host = RemoteHost(name: "Build server", destination: "server")
+        try manager.saveHost(host)
+        manager.start()
+        try await until { channel.opened == 1 }
+
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        func send(_ second: Double, sessions: [RemoteSessionSnapshot]) async throws {
+            let expected = updates + 1
+            channel.send(try RemoteFrameCodec.decode(RemoteFrameCodec.encode(
+                RemoteSnapshot(observedAt: start.addingTimeInterval(second), sessions: sessions))))
+            try await until { updates == expected }
+        }
+        func session(_ id: String, _ state: RemoteSessionState, completed: Double? = nil) -> RemoteSessionSnapshot {
+            let completedAt = completed.map { start.addingTimeInterval($0) }
+            return RemoteSessionSnapshot(id: id, agent: .codex, state: state, cwd: "/work/Project",
+                                         lastActivity: completedAt ?? start, lastCompletedAt: completedAt)
+        }
+        func failedSession(at seconds: Double) throws -> RemoteSessionSnapshot {
+            let at = ISO8601DateFormatter().string(from: start.addingTimeInterval(seconds))
+            let frame = Data("""
+                {"version":1,"observed_at":"\(at)","truncated":false,"sessions":[{
+                  "id":"failed","agent":"codex","state":"error","last_activity":"\(at)",
+                  "last_failure":{"occurred_at":"\(at)","category":"authentication"}}]}
+                """.utf8)
+            return try #require(RemoteFrameCodec.decode(frame).sessions.first)
+        }
+
+        let historical = session("historical", .idle, completed: 0)
+        let active = session("active", .working)
+        try await send(0, sessions: [historical, active, failedSession(at: 0)])
+        #expect(finished.isEmpty)
+        #expect(alerts.isEmpty)
+
+        // A completion just after the preceding sample can share its encoded second.
+        let completed = session("active", .idle, completed: 0)
+        var waiting = session("question", .waiting)
+        waiting.waitingSince = start
+        try await send(5, sessions: [historical, completed, waiting, failedSession(at: 0)])
+        #expect(finished.map(\.id) == ["remote:\(host.id.uuidString):codex:active"])
+        #expect(finished.first?.remoteHostName == host.name)
+        #expect(finished.first?.displayName == "Project")
+        #expect(alerts == [.waitingForInput])
+
+        try await send(10, sessions: [completed, waiting, failedSession(at: 8)])
+        #expect(alerts == [.waitingForInput, .failure(.authentication)])
+        try await send(15, sessions: [])
+        try await send(20, sessions: [completed, session("cancelled-or-old-helper", .working)])
+        try await send(25, sessions: [session("cancelled-or-old-helper", .idle)])
+        #expect(finished.count == 1)
+        #expect(alerts.count == 2)
+
+        // A record can finish writing after a poll even if its timestamp is older.
+        let delayed = session("fast", .working, completed: 23)
+        try await send(30, sessions: [delayed, session("pre-connection", .idle, completed: -1)])
+        #expect(finished.map(\.id).last == "remote:\(host.id.uuidString):codex:fast")
+        #expect(finished.count == 2)
+        try await send(35, sessions: [delayed])
+        #expect(finished.count == 2)
+
+        channel.disconnect()
+        try await until { channel.opened == 2 }
+        waiting.lastActivity = start.addingTimeInterval(39)
+        waiting.waitingSince = waiting.lastActivity
+        try await send(40, sessions: [session("offline", .idle, completed: 39), waiting, failedSession(at: 39)])
+        try await send(45, sessions: [session("offline", .idle, completed: 39), waiting, failedSession(at: 39)])
+        #expect(finished.count == 2)
+        #expect(alerts.count == 2)
+        try await send(50, sessions: [failedSession(at: 48)])
+        #expect(alerts == [.waitingForInput, .failure(.authentication), .failure(.authentication)])
+    }
+
     @Test func connectionOnlyVisibilityAndRemoteWaitingText() {
         let model = NotchViewModel(sessionStore: SessionStore())
         let host = RemoteHost(name: "Server", destination: "server")
@@ -188,6 +278,7 @@ private final class TestRemoteChannel: @unchecked Sendable {
             }, waitForExit: {})
     }
     func send(_ snapshot: RemoteSnapshot) { lock.withLock { continuation?.yield(snapshot) } }
+    func disconnect() { lock.withLock { continuation?.finish() } }
     private final class CancellationToken: @unchecked Sendable {
         let lock = NSLock()
         var used = false

@@ -155,6 +155,66 @@ struct RemoteCoreTests {
             try RemoteFrameCodec.decode(RemoteFrameCodec.encode(RemoteSnapshot(observedAt: now, sessions: []))).sessions
                 .isEmpty)
     }
+
+    @Test func exportsOnlyTheRecordedSessionTitles() throws {
+        let r = try root()
+        defer { try? FileManager.default.removeItem(at: r) }
+        let claude = r.appendingPathComponent("claude")
+        let codex = r.appendingPathComponent("codex/sessions")
+        let index = r.appendingPathComponent("codex/session_index.jsonl")
+        try write([
+            ["type": "user", "timestamp": stamp(-5), "message": ["content": "PRIVATE-PROMPT"]],
+            ["type": "custom-title", "sessionId": "claude-id", "customTitle": "部署验证"],
+            ["type": "ai-title", "sessionId": "claude-id", "aiTitle": "Do not override the custom title"],
+        ], to: claude.appendingPathComponent("claude-id.jsonl"))
+        try write([
+            ["type": "session_meta", "payload": ["id": "codex-id"]],
+            ["type": "event_msg", "timestamp": stamp(-1), "payload": ["type": "task_started"]],
+        ], to: codex.appendingPathComponent("rollout.jsonl"))
+        try write([["id": "codex-id", "thread_name": "Old name"],
+                   ["id": "codex-id", "thread_name": " New\u{202E} name\n "]], to: index)
+        var scanner = RemoteTranscriptScanner(claudeRoot: claude, codexRoot: codex)
+        let snapshot = try scanner.snapshot(now: now)
+        let frame = try RemoteFrameCodec.encode(snapshot)
+        let object = try #require(JSONSerialization.jsonObject(with: frame) as? [String: Any])
+        let sessions = try #require(object["sessions"] as? [[String: Any]])
+        #expect(sessions.first { $0["agent"] as? String == "claude" }?["title"] as? String == "部署验证")
+        #expect(sessions.first { $0["agent"] as? String == "codex" }?["title"] as? String == "New name")
+        #expect(!String(decoding: frame, as: UTF8.self).contains("PRIVATE-PROMPT"))
+    }
+
+    @Test(arguments: [RemoteAgent.claude, .codex])
+    func observesPendingQuestionAndFailureWithoutSendingTheirContents(agent: RemoteAgent) throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let claude = root.appendingPathComponent("claude")
+        let codex = root.appendingPathComponent("codex")
+        let file = (agent == .claude ? claude : codex).appendingPathComponent("s.jsonl")
+        let question: [String: Any] = agent == .claude
+            ? ["type": "assistant", "timestamp": stamp(-5), "message": ["content": [
+                ["type": "tool_use", "id": "q", "name": "AskUserQuestion", "input": "PRIVATE-QUESTION"]]]]
+            : ["type": "response_item", "timestamp": stamp(-5), "payload": [
+                "type": "function_call", "call_id": "q", "name": "request_user_input", "arguments": "PRIVATE-QUESTION"]]
+        let failed: [String: Any] = agent == .claude
+            ? ["type": "assistant", "timestamp": stamp(-3), "isApiErrorMessage": true,
+               "error": "rate_limit", "message": ["content": "PRIVATE-ERROR"]]
+            : ["type": "event_msg", "timestamp": stamp(-3), "payload": [
+                "type": "error", "codex_error_info": "usage_limit_exceeded", "message": "PRIVATE-ERROR"]]
+        var scanner = RemoteTranscriptScanner(claudeRoot: claude, codexRoot: codex)
+        func wireSession() throws -> [String: Any] {
+            let frame = try RemoteFrameCodec.encode(scanner.snapshot(now: now))
+            #expect(!String(decoding: frame, as: UTF8.self).contains("PRIVATE"))
+            let json = try #require(JSONSerialization.jsonObject(with: frame) as? [String: Any])
+            return try #require((json["sessions"] as? [[String: Any]])?.first)
+        }
+        try write([question], to: file)
+        #expect(try wireSession()["waiting_since"] as? String == stamp(-5))
+        try write([question, failed], to: file)
+        let failure = try wireSession()
+        #expect(failure["waiting_since"] == nil)
+        #expect((failure["last_failure"] as? [String: Any])?["category"] as? String == "rate_limit")
+        #expect((failure["last_failure"] as? [String: Any])?["occurred_at"] as? String == stamp(-3))
+    }
     @Test func rejectsOversizeVersionDuplicateAndContentInjection() throws {
         var bad = fixture()
         bad.version = 2
@@ -230,7 +290,9 @@ struct RemoteCoreTests {
                     "message": ["stop_reason": "end_turn", "content": "PRIVATE-REPLY"],
                 ],
             ], to: file)
-        #expect(try scanner.snapshot(now: now).sessions.first?.state == .idle)
+        let completed = try scanner.snapshot(now: now)
+        #expect(completed.sessions.first?.state == .idle)
+        try expectCompletion(in: completed, at: stamp(0))
     }
     @Test func codexMetadataAndRecordedTaskStates() throws {
         let r = try root()
@@ -255,7 +317,96 @@ struct RemoteCoreTests {
                     "payload": ["type": "task_complete", "last_agent_message": "PRIVATE"],
                 ]
             ], to: file)
-        #expect(try scanner.snapshot(now: now).sessions.first?.state == .idle)
+        let completed = try scanner.snapshot(now: now)
+        #expect(completed.sessions.first?.state == .idle)
+        try expectCompletion(in: completed, at: stamp(0))
+
+        for type in ["task_aborted", "task_failed", "task_complete"] {
+            try write(objects + [
+                ["type": "event_msg", "timestamp": stamp(0), "payload": ["type": type]]
+            ], to: file)
+            try expectCompletion(in: scanner.snapshot(now: now), at: nil)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func largeCodexMetadataIdentifiesSpawnedChildren(isChild: Bool) throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let claude = root.appendingPathComponent("claude")
+        let codex = root.appendingPathComponent("codex")
+        var metadata: [String: Any] = ["id": "rollout-id", "instructions": String(repeating: "x", count: 80_000)]
+        if isChild {
+            metadata["source"] = ["subagent": ["thread_spawn": ["parent_thread_id": "parent"]]]
+        }
+        try write([
+            ["type": "session_meta", "payload": metadata],
+            ["ignored": String(repeating: "x", count: 90_000)],
+            ["type": "event_msg", "timestamp": stamp(-1), "payload": [
+                "type": "task_complete", "last_agent_message": "Done"]],
+        ], to: codex.appendingPathComponent("file-name.jsonl"))
+        var scanner = RemoteTranscriptScanner(claudeRoot: claude, codexRoot: codex)
+        let session = try #require(scanner.snapshot(now: now).sessions.first)
+        #expect(session.id == "rollout-id")
+        #expect((session.lastCompletedAt != nil) == !isChild)
+    }
+
+    @Test(arguments: ["task_complete", "task_aborted", "turn_aborted"])
+    func codexOutcomeClearsOnlyTheFailureFromThatTurn(outcome: String) throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let claude = root.appendingPathComponent("claude")
+        let codex = root.appendingPathComponent("codex")
+        let file = codex.appendingPathComponent("session.jsonl")
+        func event(_ type: String, _ second: Double, fields: [String: String] = [:]) -> [String: Any] {
+            var payload = fields
+            payload["type"] = type
+            return ["type": "event_msg", "timestamp": stamp(second), "payload": payload]
+        }
+        let earlierTurn = [
+            event("task_started", -9),
+            event("task_failed", -8, fields: ["codex_error_info": "usage_limit_exceeded"]),
+        ]
+        let latestTurn = [
+            event("task_started", -5),
+            event("error", -4),
+            event(outcome, -3, fields: outcome == "task_complete" ? ["last_agent_message": "Finished"] : [:]),
+        ]
+        var scanner = RemoteTranscriptScanner(claudeRoot: claude, codexRoot: codex)
+        try write(latestTurn, to: file)
+        let latest = try #require(scanner.snapshot(now: now).sessions.first)
+        #expect(latest.lastFailure == nil)
+        #expect((latest.lastCompletedAt != nil) == (outcome == "task_complete"))
+
+        try write(earlierTurn + latestTurn, to: file)
+        let combined = try #require(scanner.snapshot(now: now).sessions.first)
+        #expect(combined.lastFailure?.category == .rateLimit)
+        #expect(combined.lastFailure?.occurredAt == now.addingTimeInterval(-8))
+    }
+
+    @Test func claudeFinalReplySupersedesTheSameTurnsError() throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let claude = root.appendingPathComponent("claude")
+        let codex = root.appendingPathComponent("codex")
+        try write([
+            ["type": "user", "timestamp": stamp(-5), "message": ["content": "Request"]],
+            ["type": "assistant", "timestamp": stamp(-4), "isApiErrorMessage": true],
+            ["type": "assistant", "timestamp": stamp(-3), "message": ["stop_reason": "end_turn", "content": "Finished"]],
+        ], to: claude.appendingPathComponent("session.jsonl"))
+        var scanner = RemoteTranscriptScanner(claudeRoot: claude, codexRoot: codex)
+        let session = try #require(scanner.snapshot(now: now).sessions.first)
+        #expect(session.lastFailure == nil)
+        #expect(session.lastCompletedAt == now.addingTimeInterval(-3))
+    }
+
+    private func expectCompletion(in snapshot: RemoteSnapshot, at timestamp: String?) throws {
+        let frame = try RemoteFrameCodec.encode(snapshot)
+        let decoded = try RemoteFrameCodec.decode(frame)
+        let json = try #require(JSONSerialization.jsonObject(with: RemoteFrameCodec.encode(decoded)) as? [String: Any])
+        let sessions = try #require(json["sessions"] as? [[String: Any]])
+        #expect(sessions.first?["last_completed_at"] as? String == timestamp)
+        #expect(!String(decoding: frame, as: UTF8.self).contains("PRIVATE"))
     }
     @Test func recencySymlinksEmptyAndUnknownAreHonest() throws {
         let r = try root()

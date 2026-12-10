@@ -407,6 +407,27 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         remoteManager.onUsage = { [weak ledger] host, observations in
             ledger?.receiveRemoteUsage(host: host, observations: observations)
         }
+        remoteManager.onSessionFinished = { session in
+            NotificationManager.shared.notifySessionFinished(
+                sessionId: session.id, agent: session.agent, projectName: session.displayName,
+                lastPrompt: nil, remoteHostName: session.remoteHostName
+            )
+        }
+        remoteManager.onSessionAlert = { session, alert in
+            switch alert {
+            case .waitingForInput:
+                guard ConfigStore().loadNotifyWaitingForInput() else { return }
+                NotificationManager.shared.notifyWaitingForUser(
+                    sessionId: session.id, agent: session.agent, projectName: session.displayName,
+                    kind: .question, remoteHostName: session.remoteHostName
+                )
+            case .failure(let category):
+                NotificationManager.shared.notifyError(
+                    sessionId: session.id, agent: session.agent, projectName: session.displayName,
+                    errorLabel: category.label, detail: nil, remoteHostName: session.remoteHostName
+                )
+            }
+        }
         remoteManager.start()
 
         // 5. Hook Installer (silent, best-effort) — same path as the Hook

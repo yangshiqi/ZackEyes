@@ -113,24 +113,28 @@ public final class NotificationManager: NSObject, UNUserNotificationCenterDelega
         agent: AgentKind,
         projectName: String,
         errorLabel: String,
-        detail: String?
+        detail: String?,
+        remoteHostName: String? = nil
     ) {
         let content = UNMutableNotificationContent()
         content.title = "⚠️ \(Self.agentTag(agent)) \(Self.displaySafe(projectName)) — \(errorLabel)"
         let agentName = Self.agentName(agent)
-        content.body = Self.sanitizePrompt(
-            detail,
-            fallback: "\(agentName) hit an API error. Click to jump to the terminal.",
-            maxLength: 140
-        )
+        if let remoteHostName {
+            content.body = "\(agentName) stopped on \(Self.displaySafe(remoteHostName)). Check the remote terminal."
+        } else {
+            content.body = Self.sanitizePrompt(
+                detail,
+                fallback: "\(agentName) hit an API error. Click to jump to the terminal.",
+                maxLength: 140
+            )
+            content.userInfo = ["sessionId": sessionId]
+        }
         if playThemeSound() {
             content.sound = nil
         } else {
             content.sound = .defaultCritical
         }
         content.interruptionLevel = .timeSensitive
-        content.userInfo = ["sessionId": sessionId]
-
         let request = UNNotificationRequest(
             identifier: "session-error-\(sessionId)-\(Int(Date().timeIntervalSince1970))",
             content: content,
@@ -148,19 +152,22 @@ public final class NotificationManager: NSObject, UNUserNotificationCenterDelega
         sessionId: String,
         agent: AgentKind,
         projectName: String,
-        lastPrompt: String?
+        lastPrompt: String?,
+        remoteHostName: String? = nil
     ) {
         let content = UNMutableNotificationContent()
         content.title = "\(Self.agentTag(agent)) \(Self.displaySafe(projectName)) — done"
-        let body = Self.sanitizePrompt(lastPrompt)
-        content.body = body
+        if let remoteHostName {
+            content.body = "\(Self.agentName(agent)) finished its turn on \(Self.displaySafe(remoteHostName))."
+        } else {
+            content.body = Self.sanitizePrompt(lastPrompt)
+            content.userInfo = ["sessionId": sessionId]
+        }
         if playThemeSound() {
             content.sound = nil
         } else {
             content.sound = .default
         }
-        content.userInfo = ["sessionId": sessionId]
-
         let request = UNNotificationRequest(
             identifier: "session-done-\(sessionId)-\(Int(Date().timeIntervalSince1970))",
             content: content,
@@ -183,13 +190,19 @@ public final class NotificationManager: NSObject, UNUserNotificationCenterDelega
         sessionId: String,
         agent: AgentKind,
         projectName: String,
-        kind: WaitingKind
+        kind: WaitingKind,
+        remoteHostName: String? = nil
     ) {
         let content = UNMutableNotificationContent()
         let what = (kind == .question) ? "needs your input" : "needs permission"
         content.title = "\(Self.agentTag(agent)) \(Self.displaySafe(projectName)) — \(what)"
         let agentName = Self.agentName(agent)
-        content.body = "\(agentName) is waiting for you. Click to jump to the terminal."
+        if let remoteHostName {
+            content.body = "\(agentName) is waiting on \(Self.displaySafe(remoteHostName)). Respond in the remote terminal."
+        } else {
+            content.body = "\(agentName) is waiting for you. Click to jump to the terminal."
+            content.userInfo = ["sessionId": sessionId]
+        }
         // Same fallback contract as the other notifiers: only fall back to the
         // system sound when no custom theme sound played (avoids double / no sound).
         if playThemeSound() {
@@ -198,8 +211,6 @@ public final class NotificationManager: NSObject, UNUserNotificationCenterDelega
             content.sound = .default
         }
         content.interruptionLevel = .timeSensitive
-        content.userInfo = ["sessionId": sessionId]
-
         // Stable per-session identifier (not timestamped): a "waiting" notice is
         // transient — once answered it's stale — so a new prompt should overwrite
         // the prior one instead of piling up in Notification Center. Delivery +

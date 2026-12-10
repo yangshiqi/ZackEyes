@@ -3,10 +3,31 @@ import Foundation
 public enum RemoteAgent: String, Codable, Sendable { case claude, codex }
 public enum RemoteSessionState: String, Codable, Sendable { case unknown, working, waiting, idle, error }
 
+public enum RemoteFailureCategory: String, Codable, Hashable, Sendable {
+    case rateLimit = "rate_limit"
+    case authentication
+    case failed
+
+    public var label: String {
+        switch self {
+        case .rateLimit: return "Rate or usage limit reached"
+        case .authentication: return "Authentication failed"
+        case .failed: return "Turn failed"
+        }
+    }
+}
+
+public struct RemoteSessionFailure: Codable, Equatable, Sendable {
+    public let occurredAt: Date
+    public let category: RemoteFailureCategory
+}
+
 public struct RemoteSessionSnapshot: Codable, Equatable, Sendable {
+    static let titleByteLimit = 240
     public var id: String
     public var agent: RemoteAgent
     public var state: RemoteSessionState
+    public var title: String?
     public var cwd: String?
     public var model: String?
     public var tool: String?
@@ -15,15 +36,19 @@ public struct RemoteSessionSnapshot: Codable, Equatable, Sendable {
     public var permissionMode: String?
     public var reasoningEffort: String?
     public var lastActivity: Date
+    public var lastCompletedAt: Date?
+    public var waitingSince: Date?
+    public var lastFailure: RemoteSessionFailure?
     public init(
         id: String, agent: RemoteAgent, state: RemoteSessionState, cwd: String? = nil,
         model: String? = nil, tool: String? = nil, lastActivity: Date,
         approvalPolicy: String? = nil, sandboxType: String? = nil, permissionMode: String? = nil,
-        reasoningEffort: String? = nil
+        reasoningEffort: String? = nil, lastCompletedAt: Date? = nil, title: String? = nil
     ) {
         self.id = id
         self.agent = agent
         self.state = state
+        self.title = title
         self.cwd = cwd
         self.model = model
         self.tool = tool
@@ -32,6 +57,7 @@ public struct RemoteSessionSnapshot: Codable, Equatable, Sendable {
         self.permissionMode = permissionMode
         self.reasoningEffort = reasoningEffort
         self.lastActivity = lastActivity
+        self.lastCompletedAt = lastCompletedAt
     }
     public var projectName: String {
         guard let cwd, !cwd.isEmpty else { return "Unknown" }
@@ -162,6 +188,8 @@ public enum RemoteFrameCodec {
         var identities = Set<String>()
         for session in snapshot.sessions {
             guard !session.id.isEmpty, validString(session.id, bytes: 128), validString(session.cwd, bytes: 2048),
+                validString(session.title, bytes: RemoteSessionSnapshot.titleByteLimit),
+                session.title?.unicodeScalars.contains(where: { $0.properties.generalCategory == .format }) != true,
                 validString(session.model, bytes: 128), validString(session.tool, bytes: 128),
                 validString(session.approvalPolicy, bytes: 128), validString(session.sandboxType, bytes: 128),
                 validString(session.permissionMode, bytes: 128), validString(session.reasoningEffort, bytes: 32),
@@ -169,6 +197,13 @@ public enum RemoteFrameCodec {
                 session.lastActivity <= snapshot.observedAt.addingTimeInterval(300),
                 identities.insert("\(session.agent.rawValue):\(session.id)").inserted
             else { throw RemoteProtocolError.invalidFrame }
+            if session.waitingSince != nil, session.state != .waiting {
+                throw RemoteProtocolError.invalidFrame
+            }
+            for event in [session.lastCompletedAt, session.waitingSince, session.lastFailure?.occurredAt].compactMap({ $0 }) {
+                guard validDate(event), event <= session.lastActivity
+                else { throw RemoteProtocolError.invalidFrame }
+            }
         }
     }
     static func isUsageTimestampEligible(_ observation: RemoteUsageObservation, observedAt: Date) -> Bool {
