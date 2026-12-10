@@ -138,7 +138,9 @@ public struct RemoteTranscriptScanner: Sendable {
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let plain = ISO8601DateFormatter()
         var questions: [String: Date] = [:]
-        var failedThisTurn = false
+        // Keep the current turn's failure provisional while reading the transcript.
+        // A later outcome can supersede it without erasing an earlier turn's failure.
+        var failureThisTurn: RemoteSessionFailure?
         var sawActivity = false
         var isCodexChild = false
         var claudeCustomTitle: String?
@@ -158,7 +160,7 @@ public struct RemoteTranscriptScanner: Sendable {
                 session.lastActivity = modified
                 session.lastCompletedAt = nil
                 session.lastFailure = nil
-                failedThisTurn = false
+                failureThisTurn = nil
                 sawActivity = false
             }
             for line in text.split(separator: "\n") {
@@ -205,9 +207,8 @@ public struct RemoteTranscriptScanner: Sendable {
                     if obj["isApiErrorMessage"] as? Bool == true {
                         session.state = .error
                         questions.removeAll()
-                        if !isChild, !failedThisTurn {
-                            session.lastFailure = RemoteSessionFailure(occurredAt: at, category: failureCategory(obj["error"]))
-                            failedThisTurn = true
+                        if !isChild, failureThisTurn == nil {
+                            failureThisTurn = RemoteSessionFailure(occurredAt: at, category: failureCategory(obj["error"]))
                         }
                         activity = true
                     } else if message["model"] as? String == "<synthetic>" {
@@ -225,7 +226,8 @@ public struct RemoteTranscriptScanner: Sendable {
                         }
                         if !blocks.contains(where: { $0["type"] as? String == "tool_result" }) {
                             questions.removeAll()
-                            failedThisTurn = false
+                            if let failureThisTurn { session.lastFailure = failureThisTurn }
+                            failureThisTurn = nil
                         }
                         for block in blocks where block["type"] as? String == "tool_result" {
                             if let id = block["tool_use_id"] as? String { questions.removeValue(forKey: id) }
@@ -249,6 +251,7 @@ public struct RemoteTranscriptScanner: Sendable {
                             session.state = .idle
                             questions.removeAll()
                             if !isChild {
+                                failureThisTurn = nil
                                 session.lastCompletedAt = at
                             }
                         }
@@ -266,25 +269,28 @@ public struct RemoteTranscriptScanner: Sendable {
                     case "task_started", "user_message":
                         session.state = .working
                         questions.removeAll()
-                        failedThisTurn = false
+                        if let failureThisTurn { session.lastFailure = failureThisTurn }
+                        failureThisTurn = nil
                         activity = true
                     case "task_complete", "task_aborted", "turn_aborted":
                         session.state = .idle
                         questions.removeAll()
                         activity = true
-                        if eventType == "task_complete", !isCodexChild,
+                        if eventType != "task_complete" {
+                            failureThisTurn = nil
+                        } else if !isCodexChild,
                             CodexCompletionPolicy.shouldNotifyUser(forTaskCompleteMessage: payload["last_agent_message"] as? String)
                         {
+                            failureThisTurn = nil
                             session.lastCompletedAt = at
                         }
                     case "error", "task_failed":
                         if eventType == "error", payload["will_retry"] as? Bool == true { continue }
                         session.state = .error
                         questions.removeAll()
-                        if !isCodexChild, !failedThisTurn {
-                            session.lastFailure = RemoteSessionFailure(
+                        if !isCodexChild, failureThisTurn == nil {
+                            failureThisTurn = RemoteSessionFailure(
                                 occurredAt: at, category: failureCategory(payload["codex_error_info"]))
-                            failedThisTurn = true
                         }
                         activity = true
                     default: break
@@ -312,6 +318,7 @@ public struct RemoteTranscriptScanner: Sendable {
             }
         }
         if session.state == .waiting { session.waitingSince = questions.values.max() }
+        session.lastFailure = failureThisTurn ?? session.lastFailure
         session.title = claudeCustomTitle ?? claudeAITitle
         return session
     }

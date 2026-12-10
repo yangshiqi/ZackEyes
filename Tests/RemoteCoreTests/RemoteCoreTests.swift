@@ -329,6 +329,55 @@ struct RemoteCoreTests {
         }
     }
 
+    @Test(arguments: ["task_complete", "task_aborted", "turn_aborted"])
+    func codexOutcomeClearsOnlyTheFailureFromThatTurn(outcome: String) throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let claude = root.appendingPathComponent("claude")
+        let codex = root.appendingPathComponent("codex")
+        let file = codex.appendingPathComponent("session.jsonl")
+        func event(_ type: String, _ second: Double, fields: [String: String] = [:]) -> [String: Any] {
+            var payload = fields
+            payload["type"] = type
+            return ["type": "event_msg", "timestamp": stamp(second), "payload": payload]
+        }
+        let earlierTurn = [
+            event("task_started", -9),
+            event("task_failed", -8, fields: ["codex_error_info": "usage_limit_exceeded"]),
+        ]
+        let latestTurn = [
+            event("task_started", -5),
+            event("error", -4),
+            event(outcome, -3, fields: outcome == "task_complete" ? ["last_agent_message": "Finished"] : [:]),
+        ]
+        var scanner = RemoteTranscriptScanner(claudeRoot: claude, codexRoot: codex)
+        try write(latestTurn, to: file)
+        let latest = try #require(scanner.snapshot(now: now).sessions.first)
+        #expect(latest.lastFailure == nil)
+        #expect((latest.lastCompletedAt != nil) == (outcome == "task_complete"))
+
+        try write(earlierTurn + latestTurn, to: file)
+        let combined = try #require(scanner.snapshot(now: now).sessions.first)
+        #expect(combined.lastFailure?.category == .rateLimit)
+        #expect(combined.lastFailure?.occurredAt == now.addingTimeInterval(-8))
+    }
+
+    @Test func claudeFinalReplySupersedesTheSameTurnsError() throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let claude = root.appendingPathComponent("claude")
+        let codex = root.appendingPathComponent("codex")
+        try write([
+            ["type": "user", "timestamp": stamp(-5), "message": ["content": "Request"]],
+            ["type": "assistant", "timestamp": stamp(-4), "isApiErrorMessage": true],
+            ["type": "assistant", "timestamp": stamp(-3), "message": ["stop_reason": "end_turn", "content": "Finished"]],
+        ], to: claude.appendingPathComponent("session.jsonl"))
+        var scanner = RemoteTranscriptScanner(claudeRoot: claude, codexRoot: codex)
+        let session = try #require(scanner.snapshot(now: now).sessions.first)
+        #expect(session.lastFailure == nil)
+        #expect(session.lastCompletedAt == now.addingTimeInterval(-3))
+    }
+
     private func expectCompletion(in snapshot: RemoteSnapshot, at timestamp: String?) throws {
         let frame = try RemoteFrameCodec.encode(snapshot)
         let decoded = try RemoteFrameCodec.decode(frame)
