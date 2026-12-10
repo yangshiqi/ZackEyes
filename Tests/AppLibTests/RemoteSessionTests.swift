@@ -201,9 +201,12 @@ import Testing
         #expect(finished.count == 1)
         #expect(alerts.count == 2)
 
-        // The agent may already be working on the next turn by the next poll.
-        try await send(30, sessions: [session("fast", .working, completed: 28)])
+        // A record can finish writing after a poll even if its timestamp is older.
+        let delayed = session("fast", .working, completed: 23)
+        try await send(30, sessions: [delayed, session("pre-connection", .idle, completed: -1)])
         #expect(finished.map(\.id).last == "remote:\(host.id.uuidString):codex:fast")
+        #expect(finished.count == 2)
+        try await send(35, sessions: [delayed])
         #expect(finished.count == 2)
 
         channel.disconnect()

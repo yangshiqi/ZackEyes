@@ -63,7 +63,7 @@ public struct RemoteTranscriptScanner: Sendable {
                 {
                     entry = hit
                 } else {
-                    guard let text = try Self.readMetadata(file) else { continue }
+                    guard let text = try Self.readMetadata(file, extendFirstLine: agent == .codex) else { continue }
                     let session = Self.parse(
                         regions: text, agent: agent, id: file.deletingPathExtension().lastPathComponent,
                         modified: modified, now: now)
@@ -142,7 +142,8 @@ public struct RemoteTranscriptScanner: Sendable {
         // A later outcome can supersede it without erasing an earlier turn's failure.
         var failureThisTurn: RemoteSessionFailure?
         var sawActivity = false
-        var isCodexChild = false
+        // An unreadable oversized Codex header leaves session ownership unknown.
+        var canAlertCodex = regions.count == 1 || regions.first?.isEmpty == false
         var claudeCustomTitle: String?
         var claudeAITitle: String?
         for (index, text) in regions.enumerated() {
@@ -184,7 +185,7 @@ public struct RemoteTranscriptScanner: Sendable {
                         let source = payload["source"] as? [String: Any]
                         let subagent = source?["subagent"] as? [String: Any]
                         let spawn = subagent?["thread_spawn"] as? [String: Any]
-                        isCodexChild = [payload["parent_thread_id"], spawn?["parent_thread_id"]]
+                        canAlertCodex = ![payload["parent_thread_id"], spawn?["parent_thread_id"]]
                             .contains { ($0 as? String)?.isEmpty == false }
                     }
                     if type == "turn_context" {
@@ -278,7 +279,7 @@ public struct RemoteTranscriptScanner: Sendable {
                         activity = true
                         if eventType != "task_complete" {
                             failureThisTurn = nil
-                        } else if !isCodexChild,
+                        } else if canAlertCodex,
                             CodexCompletionPolicy.shouldNotifyUser(forTaskCompleteMessage: payload["last_agent_message"] as? String)
                         {
                             failureThisTurn = nil
@@ -288,7 +289,7 @@ public struct RemoteTranscriptScanner: Sendable {
                         if eventType == "error", payload["will_retry"] as? Bool == true { continue }
                         session.state = .error
                         questions.removeAll()
-                        if !isCodexChild, failureThisTurn == nil {
+                        if canAlertCodex, failureThisTurn == nil {
                             failureThisTurn = RemoteSessionFailure(
                                 occurredAt: at, category: failureCategory(payload["codex_error_info"]))
                         }
@@ -301,7 +302,7 @@ public struct RemoteTranscriptScanner: Sendable {
                         session.tool = clean(payload["name"] as? String ?? kind, bytes: 128)
                         if session.tool?.components(separatedBy: ".").last == "request_user_input" {
                             let id = payload["call_id"] as? String ?? "question"
-                            if !isCodexChild, questions[id] == nil { questions[id] = at }
+                            if canAlertCodex, questions[id] == nil { questions[id] = at }
                         }
                         session.state = questions.isEmpty ? .working : .waiting
                         activity = true
@@ -355,7 +356,7 @@ public struct RemoteTranscriptScanner: Sendable {
     }
 
     /// Read two bounded regions, without following a swapped link or FIFO.
-    private static func readMetadata(_ url: URL) throws -> [String]? {
+    private static func readMetadata(_ url: URL, extendFirstLine: Bool = false) throws -> [String]? {
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else {
             if errno == ENOENT { return nil }
@@ -372,7 +373,16 @@ public struct RemoteTranscriptScanner: Sendable {
             return [String(decoding: try handle.read(upToCount: 2 * limit) ?? Data(), as: UTF8.self)]
         }
         var head = try handle.read(upToCount: limit) ?? Data()
-        if let newline = head.lastIndex(of: 10) { head = Data(head[...newline]) } else { head = Data() }
+        if let newline = head.lastIndex(of: 10) {
+            head = Data(head[...newline])
+        } else if extendFirstLine {
+            // Codex can include long instructions in the first session_meta row.
+            // Read only that row outside the usual head window, up to 1 MiB.
+            head.append(try handle.read(upToCount: 1_048_576 - head.count) ?? Data())
+            head = head.firstIndex(of: 10).map { Data(head[...$0]) } ?? Data()
+        } else {
+            head = Data()
+        }
         try handle.seek(toOffset: UInt64(Int(info.st_size) - limit))
         var tail = try handle.read(upToCount: limit) ?? Data()
         if let newline = tail.firstIndex(of: 10) {

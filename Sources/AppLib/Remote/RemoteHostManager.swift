@@ -182,14 +182,15 @@ public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
     }
 
     private struct SessionEventCursor {
-        private var observedThrough: Date?
-        private var eventsAtBoundary: Set<SessionEvent> = []
+        private var baseline: Date?
+        private var latestSeen: [SessionEvent: Date] = [:]
 
         mutating func advance(_ snapshot: RemoteSnapshot, host: RemoteHost) -> [SessionEvent] {
-            if let observedThrough, snapshot.observedAt <= observedThrough { return [] }
+            let cutoff = baseline ?? snapshot.observedAt
+            defer { baseline = cutoff }
             var fresh: [SessionEvent] = []
-            var nextBoundary: Set<SessionEvent> = []
             for session in snapshot.sessions {
+                let sessionID = host.sessionID(for: session)
                 var candidates: [(Date?, SessionEvent.Kind)] = [
                     (session.lastCompletedAt, .finished),
                     (session.waitingSince, .alert(.waitingForInput)),
@@ -198,20 +199,15 @@ public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
                     candidates.append((failure.occurredAt, .alert(.failure(failure.category))))
                 }
                 for (timestamp, kind) in candidates {
-                    guard let timestamp, timestamp <= snapshot.observedAt else { continue }
-                    let event = SessionEvent(sessionID: host.sessionID(for: session), kind: kind)
-                    if timestamp == snapshot.observedAt { nextBoundary.insert(event) }
-                    // Wire dates have second precision. A new event can share the preceding
-                    // sample's second, so remember the events already present at that boundary.
-                    if let observedThrough, timestamp >= observedThrough,
-                        timestamp > observedThrough || !eventsAtBoundary.contains(event)
-                    {
-                        fresh.append(event)
-                    }
+                    guard let timestamp, timestamp >= cutoff, timestamp <= snapshot.observedAt else { continue }
+                    let event = SessionEvent(sessionID: sessionID, kind: kind)
+                    if let seen = latestSeen[event], timestamp <= seen { continue }
+                    latestSeen[event] = timestamp
+                    // The first frame seeds the baseline. Later frames can reveal
+                    // a newly completed record with an older timestamp.
+                    if baseline != nil { fresh.append(event) }
                 }
             }
-            observedThrough = snapshot.observedAt
-            eventsAtBoundary = nextBoundary
             return fresh
         }
     }

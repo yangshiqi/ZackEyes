@@ -329,6 +329,28 @@ struct RemoteCoreTests {
         }
     }
 
+    @Test(arguments: [true, false])
+    func largeCodexMetadataIdentifiesSpawnedChildren(isChild: Bool) throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let claude = root.appendingPathComponent("claude")
+        let codex = root.appendingPathComponent("codex")
+        var metadata: [String: Any] = ["id": "rollout-id", "instructions": String(repeating: "x", count: 80_000)]
+        if isChild {
+            metadata["source"] = ["subagent": ["thread_spawn": ["parent_thread_id": "parent"]]]
+        }
+        try write([
+            ["type": "session_meta", "payload": metadata],
+            ["ignored": String(repeating: "x", count: 90_000)],
+            ["type": "event_msg", "timestamp": stamp(-1), "payload": [
+                "type": "task_complete", "last_agent_message": "Done"]],
+        ], to: codex.appendingPathComponent("file-name.jsonl"))
+        var scanner = RemoteTranscriptScanner(claudeRoot: claude, codexRoot: codex)
+        let session = try #require(scanner.snapshot(now: now).sessions.first)
+        #expect(session.id == "rollout-id")
+        #expect((session.lastCompletedAt != nil) == !isChild)
+    }
+
     @Test(arguments: ["task_complete", "task_aborted", "turn_aborted"])
     func codexOutcomeClearsOnlyTheFailureFromThatTurn(outcome: String) throws {
         let root = try root()
