@@ -137,7 +137,8 @@ public struct RemoteTranscriptScanner: Sendable {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let plain = ISO8601DateFormatter()
-        var questions = Set<String>()
+        var questions: [String: Date] = [:]
+        var failedThisTurn = false
         var sawActivity = false
         var isCodexChild = false
         var claudeCustomTitle: String?
@@ -156,6 +157,8 @@ public struct RemoteTranscriptScanner: Sendable {
                 session.tool = nil
                 session.lastActivity = modified
                 session.lastCompletedAt = nil
+                session.lastFailure = nil
+                failedThisTurn = false
                 sawActivity = false
             }
             for line in text.split(separator: "\n") {
@@ -193,6 +196,7 @@ public struct RemoteTranscriptScanner: Sendable {
                 else { continue }
                 var activity = false
                 if agent == .claude {
+                    let isChild = obj["isSidechain"] as? Bool == true
                     if obj.keys.contains("permissionMode") || obj.keys.contains("permission_mode") {
                         session.permissionMode = clean(
                             (obj["permissionMode"] ?? obj["permission_mode"]) as? String, bytes: 128)
@@ -200,6 +204,11 @@ public struct RemoteTranscriptScanner: Sendable {
                     let message = obj["message"] as? [String: Any] ?? [:]
                     if obj["isApiErrorMessage"] as? Bool == true {
                         session.state = .error
+                        questions.removeAll()
+                        if !isChild, !failedThisTurn {
+                            session.lastFailure = RemoteSessionFailure(occurredAt: at, category: failureCategory(obj["error"]))
+                            failedThisTurn = true
+                        }
                         activity = true
                     } else if message["model"] as? String == "<synthetic>" {
                         continue
@@ -216,9 +225,10 @@ public struct RemoteTranscriptScanner: Sendable {
                         }
                         if !blocks.contains(where: { $0["type"] as? String == "tool_result" }) {
                             questions.removeAll()
+                            failedThisTurn = false
                         }
                         for block in blocks where block["type"] as? String == "tool_result" {
-                            if let id = block["tool_use_id"] as? String { questions.remove(id) }
+                            if let id = block["tool_use_id"] as? String { questions.removeValue(forKey: id) }
                         }
                         session.state = questions.isEmpty ? .working : .waiting
                         activity = true
@@ -230,19 +240,20 @@ public struct RemoteTranscriptScanner: Sendable {
                         where block["type"] as? String == "tool_use" {
                             session.tool = clean(block["name"] as? String, bytes: 128)
                             if session.tool == "AskUserQuestion" {
-                                questions.insert(block["id"] as? String ?? "question")
+                                let id = block["id"] as? String ?? "question"
+                                if !isChild, questions[id] == nil { questions[id] = at }
                                 session.state = .waiting
                             }
                         }
                         if ["end_turn", "stop_sequence"].contains(message["stop_reason"] as? String ?? "") {
                             session.state = .idle
                             questions.removeAll()
-                            if obj["isSidechain"] as? Bool != true {
+                            if !isChild {
                                 session.lastCompletedAt = at
                             }
                         }
                     } else if type == "system", obj["subtype"] as? String == "turn_duration" {
-                        session.state = .idle
+                        if session.state != .error { session.state = .idle }
                         questions.removeAll()
                         activity = true
                     }
@@ -255,6 +266,7 @@ public struct RemoteTranscriptScanner: Sendable {
                     case "task_started", "user_message":
                         session.state = .working
                         questions.removeAll()
+                        failedThisTurn = false
                         activity = true
                     case "task_complete", "task_aborted", "turn_aborted":
                         session.state = .idle
@@ -266,7 +278,14 @@ public struct RemoteTranscriptScanner: Sendable {
                             session.lastCompletedAt = at
                         }
                     case "error", "task_failed":
+                        if eventType == "error", payload["will_retry"] as? Bool == true { continue }
                         session.state = .error
+                        questions.removeAll()
+                        if !isCodexChild, !failedThisTurn {
+                            session.lastFailure = RemoteSessionFailure(
+                                occurredAt: at, category: failureCategory(payload["codex_error_info"]))
+                            failedThisTurn = true
+                        }
                         activity = true
                     default: break
                     }
@@ -275,12 +294,13 @@ public struct RemoteTranscriptScanner: Sendable {
                     if ["function_call", "custom_tool_call", "local_shell_call", "web_search_call"].contains(kind) {
                         session.tool = clean(payload["name"] as? String ?? kind, bytes: 128)
                         if session.tool?.components(separatedBy: ".").last == "request_user_input" {
-                            questions.insert(payload["call_id"] as? String ?? "question")
+                            let id = payload["call_id"] as? String ?? "question"
+                            if !isCodexChild, questions[id] == nil { questions[id] = at }
                         }
                         session.state = questions.isEmpty ? .working : .waiting
                         activity = true
                     } else if ["function_call_output", "custom_tool_call_output"].contains(kind) {
-                        if let id = payload["call_id"] as? String { questions.remove(id) }
+                        if let id = payload["call_id"] as? String { questions.removeValue(forKey: id) }
                         session.state = questions.isEmpty ? .working : .waiting
                         activity = true
                     }
@@ -291,8 +311,17 @@ public struct RemoteTranscriptScanner: Sendable {
                 }
             }
         }
+        if session.state == .waiting { session.waitingSince = questions.values.max() }
         session.title = claudeCustomTitle ?? claudeAITitle
         return session
+    }
+
+    private static func failureCategory(_ code: Any?) -> RemoteFailureCategory {
+        switch code as? String {
+        case "rate_limit", "rate_limited", "usage_limit_exceeded": return .rateLimit
+        case "authentication_failed", "authentication_error", "unauthorized": return .authentication
+        default: return .failed
+        }
     }
     private static func updateCodexMetadata(
         _ payload: [String: Any], effortKey: String, session: inout RemoteSessionSnapshot

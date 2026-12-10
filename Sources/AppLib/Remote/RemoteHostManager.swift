@@ -1,6 +1,11 @@
 import Foundation
 import RemoteCore
 
+public enum RemoteSessionAlert: Hashable, Sendable {
+    case waitingForInput
+    case failure(RemoteFailureCategory)
+}
+
 public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
     public enum Phase: String, Sendable { case disabled, connecting, connected, failed }
     public var host: RemoteHost
@@ -40,6 +45,7 @@ public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
     public var onChange: (() -> Void)?
     public var onUsage: ((UUID, [RemoteUsageObservation]) -> Void)?
     public var onSessionFinished: ((SessionInfo) -> Void)?
+    public var onSessionAlert: ((SessionInfo, RemoteSessionAlert) -> Void)?
     private let sessionStore: SessionStore
     private let store: RemoteHostStore
     private let connect: Connector
@@ -133,15 +139,19 @@ public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
             do {
                 let current = try connect(host)
                 connection = current
-                var completions = CompletionCursor()
+                var events = SessionEventCursor()
                 try await withTaskCancellationHandler {
                     for try await snapshot in current.snapshots {
                         guard !Task.isCancelled, generations[host.id] == generation else { break }
                         try sessionStore.replaceRemoteSessions(host: host, snapshot: snapshot)
                         failures = 0
                         setStatus(host, phase: .connected, snapshot: snapshot)
-                        for id in completions.advance(snapshot, host: host) {
-                            if let session = sessionStore.sessions[id] { onSessionFinished?(session) }
+                        for event in events.advance(snapshot, host: host) {
+                            guard let session = sessionStore.sessions[event.sessionID] else { continue }
+                            switch event.kind {
+                            case .finished: onSessionFinished?(session)
+                            case .alert(let alert): onSessionAlert?(session, alert)
+                            }
                         }
                         if let usage = snapshot.usage, !usage.isEmpty { onUsage?(snapshot.usageSource ?? host.id, usage) }
                     }
@@ -162,29 +172,47 @@ public struct RemoteHostStatus: Identifiable, Equatable, Sendable {
         }
     }
 
-    private struct CompletionCursor {
-        private var observedThrough: Date?
-        private var completedAtBoundary: Set<String> = []
+    private struct SessionEvent: Hashable {
+        enum Kind: Hashable {
+            case finished
+            case alert(RemoteSessionAlert)
+        }
+        let sessionID: String
+        let kind: Kind
+    }
 
-        mutating func advance(_ snapshot: RemoteSnapshot, host: RemoteHost) -> [String] {
+    private struct SessionEventCursor {
+        private var observedThrough: Date?
+        private var eventsAtBoundary: Set<SessionEvent> = []
+
+        mutating func advance(_ snapshot: RemoteSnapshot, host: RemoteHost) -> [SessionEvent] {
             if let observedThrough, snapshot.observedAt <= observedThrough { return [] }
-            var finished: [String] = []
-            var nextBoundary: Set<String> = []
+            var fresh: [SessionEvent] = []
+            var nextBoundary: Set<SessionEvent> = []
             for session in snapshot.sessions {
-                guard let completed = session.lastCompletedAt, completed <= snapshot.observedAt else { continue }
-                let id = host.sessionID(for: session)
-                if completed == snapshot.observedAt { nextBoundary.insert(id) }
-                // Wire dates have second precision. A completion just after the
-                // preceding sample can share its second with that sample.
-                if let observedThrough, completed >= observedThrough,
-                    completed > observedThrough || !completedAtBoundary.contains(id)
-                {
-                    finished.append(id)
+                var candidates: [(Date?, SessionEvent.Kind)] = [
+                    (session.lastCompletedAt, .finished),
+                    (session.waitingSince, .alert(.waitingForInput)),
+                ]
+                if let failure = session.lastFailure {
+                    candidates.append((failure.occurredAt, .alert(.failure(failure.category))))
+                }
+                for (timestamp, kind) in candidates {
+                    guard let timestamp, timestamp <= snapshot.observedAt else { continue }
+                    let event = SessionEvent(sessionID: host.sessionID(for: session), kind: kind)
+                    if timestamp == snapshot.observedAt { nextBoundary.insert(event) }
+                    // Wire dates have second precision. A new event can share the preceding
+                    // sample's second, so remember the events already present at that boundary.
+                    if let observedThrough, timestamp >= observedThrough,
+                        timestamp > observedThrough || !eventsAtBoundary.contains(event)
+                    {
+                        fresh.append(event)
+                    }
                 }
             }
             observedThrough = snapshot.observedAt
-            completedAtBoundary = nextBoundary
-            return finished
+            eventsAtBoundary = nextBoundary
+            return fresh
         }
     }
 

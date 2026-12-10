@@ -39,7 +39,9 @@ extension SessionStore {
             } else if remote.agent == .claude, let mode = remote.permissionMode {
                 session.permissionRisk = PermissionRiskLevel.fromClaudeMode(mode)
             }
-            if remote.state == .error { session.errorMessage = "Remote agent reported an error" }
+            if remote.state == .error {
+                session.errorMessage = remote.lastFailure?.category.label ?? "Remote agent reported an error"
+            }
             updated[id] = session
         }
         sessions = updated

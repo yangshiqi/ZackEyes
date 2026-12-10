@@ -135,7 +135,7 @@ import Testing
         manager.stop()
     }
 
-    @Test func managerNotifiesOnlyFreshCompletionsOnTheCurrentSSHConnection() async throws {
+    @Test func managerNotifiesOnlyFreshSessionEventsOnTheCurrentSSHConnection() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let channel = TestRemoteChannel()
@@ -146,8 +146,10 @@ import Testing
         defer { manager.stop() }
         var updates = 0
         var finished: [SessionInfo] = []
+        var alerts: [RemoteSessionAlert] = []
         manager.onChange = { updates += 1 }
         manager.onSessionFinished = { finished.append($0) }
+        manager.onSessionAlert = { _, alert in alerts.append(alert) }
         let host = RemoteHost(name: "Build server", destination: "server")
         try manager.saveHost(host)
         manager.start()
@@ -165,24 +167,39 @@ import Testing
             return RemoteSessionSnapshot(id: id, agent: .codex, state: state, cwd: "/work/Project",
                                          lastActivity: completedAt ?? start, lastCompletedAt: completedAt)
         }
+        func failedSession(at seconds: Double) throws -> RemoteSessionSnapshot {
+            let at = ISO8601DateFormatter().string(from: start.addingTimeInterval(seconds))
+            let frame = Data("""
+                {"version":1,"observed_at":"\(at)","truncated":false,"sessions":[{
+                  "id":"failed","agent":"codex","state":"error","last_activity":"\(at)",
+                  "last_failure":{"occurred_at":"\(at)","category":"authentication"}}]}
+                """.utf8)
+            return try #require(RemoteFrameCodec.decode(frame).sessions.first)
+        }
 
         let historical = session("historical", .idle, completed: 0)
         let active = session("active", .working)
-        try await send(0, sessions: [historical, active])
+        try await send(0, sessions: [historical, active, failedSession(at: 0)])
         #expect(finished.isEmpty)
+        #expect(alerts.isEmpty)
 
         // A completion just after the preceding sample can share its encoded second.
         let completed = session("active", .idle, completed: 0)
-        try await send(5, sessions: [historical, completed])
+        var waiting = session("question", .waiting)
+        waiting.waitingSince = start
+        try await send(5, sessions: [historical, completed, waiting, failedSession(at: 0)])
         #expect(finished.map(\.id) == ["remote:\(host.id.uuidString):codex:active"])
         #expect(finished.first?.remoteHostName == host.name)
         #expect(finished.first?.displayName == "Project")
+        #expect(alerts == [.waitingForInput])
 
-        try await send(10, sessions: [completed])
+        try await send(10, sessions: [completed, waiting, failedSession(at: 8)])
+        #expect(alerts == [.waitingForInput, .failure(.authentication)])
         try await send(15, sessions: [])
         try await send(20, sessions: [completed, session("cancelled-or-old-helper", .working)])
         try await send(25, sessions: [session("cancelled-or-old-helper", .idle)])
         #expect(finished.count == 1)
+        #expect(alerts.count == 2)
 
         // The agent may already be working on the next turn by the next poll.
         try await send(30, sessions: [session("fast", .working, completed: 28)])
@@ -191,9 +208,14 @@ import Testing
 
         channel.disconnect()
         try await until { channel.opened == 2 }
-        try await send(40, sessions: [session("offline", .idle, completed: 39)])
-        try await send(45, sessions: [session("offline", .idle, completed: 39)])
+        waiting.lastActivity = start.addingTimeInterval(39)
+        waiting.waitingSince = waiting.lastActivity
+        try await send(40, sessions: [session("offline", .idle, completed: 39), waiting, failedSession(at: 39)])
+        try await send(45, sessions: [session("offline", .idle, completed: 39), waiting, failedSession(at: 39)])
         #expect(finished.count == 2)
+        #expect(alerts.count == 2)
+        try await send(50, sessions: [failedSession(at: 48)])
+        #expect(alerts == [.waitingForInput, .failure(.authentication), .failure(.authentication)])
     }
 
     @Test func connectionOnlyVisibilityAndRemoteWaitingText() {

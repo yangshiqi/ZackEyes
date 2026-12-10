@@ -3,6 +3,25 @@ import Foundation
 public enum RemoteAgent: String, Codable, Sendable { case claude, codex }
 public enum RemoteSessionState: String, Codable, Sendable { case unknown, working, waiting, idle, error }
 
+public enum RemoteFailureCategory: String, Codable, Hashable, Sendable {
+    case rateLimit = "rate_limit"
+    case authentication
+    case failed
+
+    public var label: String {
+        switch self {
+        case .rateLimit: return "Rate or usage limit reached"
+        case .authentication: return "Authentication failed"
+        case .failed: return "Turn failed"
+        }
+    }
+}
+
+public struct RemoteSessionFailure: Codable, Equatable, Sendable {
+    public let occurredAt: Date
+    public let category: RemoteFailureCategory
+}
+
 public struct RemoteSessionSnapshot: Codable, Equatable, Sendable {
     static let titleByteLimit = 240
     public var id: String
@@ -18,6 +37,8 @@ public struct RemoteSessionSnapshot: Codable, Equatable, Sendable {
     public var reasoningEffort: String?
     public var lastActivity: Date
     public var lastCompletedAt: Date?
+    public var waitingSince: Date?
+    public var lastFailure: RemoteSessionFailure?
     public init(
         id: String, agent: RemoteAgent, state: RemoteSessionState, cwd: String? = nil,
         model: String? = nil, tool: String? = nil, lastActivity: Date,
@@ -176,8 +197,11 @@ public enum RemoteFrameCodec {
                 session.lastActivity <= snapshot.observedAt.addingTimeInterval(300),
                 identities.insert("\(session.agent.rawValue):\(session.id)").inserted
             else { throw RemoteProtocolError.invalidFrame }
-            if let completed = session.lastCompletedAt {
-                guard validDate(completed), completed <= session.lastActivity
+            if session.waitingSince != nil, session.state != .waiting {
+                throw RemoteProtocolError.invalidFrame
+            }
+            for event in [session.lastCompletedAt, session.waitingSince, session.lastFailure?.occurredAt].compactMap({ $0 }) {
+                guard validDate(event), event <= session.lastActivity
                 else { throw RemoteProtocolError.invalidFrame }
             }
         }

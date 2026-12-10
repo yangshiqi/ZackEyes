@@ -413,6 +413,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 lastPrompt: nil, remoteHostName: session.remoteHostName
             )
         }
+        remoteManager.onSessionAlert = { session, alert in
+            switch alert {
+            case .waitingForInput:
+                guard ConfigStore().loadNotifyWaitingForInput() else { return }
+                NotificationManager.shared.notifyWaitingForUser(
+                    sessionId: session.id, agent: session.agent, projectName: session.displayName,
+                    kind: .question, remoteHostName: session.remoteHostName
+                )
+            case .failure(let category):
+                NotificationManager.shared.notifyError(
+                    sessionId: session.id, agent: session.agent, projectName: session.displayName,
+                    errorLabel: category.label, detail: nil, remoteHostName: session.remoteHostName
+                )
+            }
+        }
         remoteManager.start()
 
         // 5. Hook Installer (silent, best-effort) — same path as the Hook

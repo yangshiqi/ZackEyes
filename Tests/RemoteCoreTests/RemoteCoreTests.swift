@@ -182,6 +182,39 @@ struct RemoteCoreTests {
         #expect(sessions.first { $0["agent"] as? String == "codex" }?["title"] as? String == "New name")
         #expect(!String(decoding: frame, as: UTF8.self).contains("PRIVATE-PROMPT"))
     }
+
+    @Test(arguments: [RemoteAgent.claude, .codex])
+    func observesPendingQuestionAndFailureWithoutSendingTheirContents(agent: RemoteAgent) throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let claude = root.appendingPathComponent("claude")
+        let codex = root.appendingPathComponent("codex")
+        let file = (agent == .claude ? claude : codex).appendingPathComponent("s.jsonl")
+        let question: [String: Any] = agent == .claude
+            ? ["type": "assistant", "timestamp": stamp(-5), "message": ["content": [
+                ["type": "tool_use", "id": "q", "name": "AskUserQuestion", "input": "PRIVATE-QUESTION"]]]]
+            : ["type": "response_item", "timestamp": stamp(-5), "payload": [
+                "type": "function_call", "call_id": "q", "name": "request_user_input", "arguments": "PRIVATE-QUESTION"]]
+        let failed: [String: Any] = agent == .claude
+            ? ["type": "assistant", "timestamp": stamp(-3), "isApiErrorMessage": true,
+               "error": "rate_limit", "message": ["content": "PRIVATE-ERROR"]]
+            : ["type": "event_msg", "timestamp": stamp(-3), "payload": [
+                "type": "error", "codex_error_info": "usage_limit_exceeded", "message": "PRIVATE-ERROR"]]
+        var scanner = RemoteTranscriptScanner(claudeRoot: claude, codexRoot: codex)
+        func wireSession() throws -> [String: Any] {
+            let frame = try RemoteFrameCodec.encode(scanner.snapshot(now: now))
+            #expect(!String(decoding: frame, as: UTF8.self).contains("PRIVATE"))
+            let json = try #require(JSONSerialization.jsonObject(with: frame) as? [String: Any])
+            return try #require((json["sessions"] as? [[String: Any]])?.first)
+        }
+        try write([question], to: file)
+        #expect(try wireSession()["waiting_since"] as? String == stamp(-5))
+        try write([question, failed], to: file)
+        let failure = try wireSession()
+        #expect(failure["waiting_since"] == nil)
+        #expect((failure["last_failure"] as? [String: Any])?["category"] as? String == "rate_limit")
+        #expect((failure["last_failure"] as? [String: Any])?["occurred_at"] as? String == stamp(-3))
+    }
     @Test func rejectsOversizeVersionDuplicateAndContentInjection() throws {
         var bad = fixture()
         bad.version = 2
